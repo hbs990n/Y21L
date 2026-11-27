@@ -20,6 +20,8 @@
 #include <linux/screen_info.h>
 #include <linux/of_platform.h>
 #include <linux/init.h>
+
+extern void kboot_fb_stage(int n);
 #include <linux/kexec.h>
 #include <linux/of_fdt.h>
 #include <linux/cpu.h>
@@ -916,6 +918,9 @@ void __init setup_arch(char **cmdline_p)
 		mdesc->init_early();
 
 	init_random_pool();
+
+	/* bring-up: mark progress in the LK splash framebuffer */
+	kboot_fb_stage(1);
 }
 
 
