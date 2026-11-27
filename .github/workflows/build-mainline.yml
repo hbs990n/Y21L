@@ -1,0 +1,116 @@
+name: build-mainline
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout (占位仓库，仅为了拿到 .github 下的脚本)
+        uses: actions/checkout@v4
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev libncurses-dev \
+            gcc-aarch64-linux-gnu cpio device-tree-compiler busybox-static xz-utils git
+
+      - name: 拉取 msm8916-mainline 内核（wip/msm8916/7.0 分支）
+        run: |
+          git clone --depth 1 --branch wip/msm8916/7.0 \
+            https://github.com/msm8916-mainline/linux.git mlinux
+          cd mlinux
+          git log -1 --oneline
+
+      - name: 配置（msm8916_defconfig + 开显示控制台/initramfs）
+        run: |
+          cd mlinux
+          export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+          make msm8916_defconfig
+          scripts/config --enable CONFIG_BLK_DEV_INITRD \
+                         --enable CONFIG_RD_GZIP \
+                         --enable CONFIG_DEVTMPFS \
+                         --enable CONFIG_DEVTMPFS_MOUNT \
+                         --enable CONFIG_VT \
+                         --enable CONFIG_VT_CONSOLE \
+                         --enable CONFIG_DRM \
+                         --enable CONFIG_DRM_FBDEV_EMULATION \
+                         --enable CONFIG_DRM_MSM \
+                         --enable CONFIG_FB \
+                         --enable CONFIG_FRAMEBUFFER_CONSOLE \
+                         --enable CONFIG_INPUT_EVDEV
+          make olddefconfig
+          grep -E "CONFIG_DRM_MSM=|CONFIG_FRAMEBUFFER_CONSOLE=|CONFIG_VT=" .config
+
+      - name: 编译内核与设备树
+        run: |
+          cd mlinux
+          export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+          make -j$(nproc) Image.gz dtbs > build.log 2>&1 || true
+          grep -nE "error:|Error [0-9]|fatal error|No rule to make" build.log > errors.txt || true
+          if [ -s errors.txt ]; then
+            echo "===== 错误汇总（$(wc -l < errors.txt) 行）====="
+            head -60 errors.txt
+          else
+            echo "===== 无 error ====="
+          fi
+          tail -8 build.log
+          ls -l arch/arm64/boot/Image.gz
+          ls -l arch/arm64/boot/dts/qcom/msm8916-vivo-y21l.dtb
+
+      - name: 制作最小 initramfs（busybox + 屏幕上能看到的 shell）
+        run: |
+          set -e
+          rm -rf irdir && mkdir -p irdir/bin irdir/dev irdir/proc irdir/sys irdir/tmp
+          cp /bin/busybox irdir/bin/busybox
+          chmod +x irdir/bin/busybox
+          cat > irdir/init <<'EOF'
+          #!/bin/busybox sh
+          /bin/busybox --install -s /bin
+          mount -t proc proc /proc
+          mount -t sysfs sysfs /sys
+          mount -t devtmpfs devtmpfs /dev 2>/dev/null
+          echo ""
+          echo "======================================"
+          echo "  MAINLINE KERNEL IS ALIVE (Y21L)"
+          echo "======================================"
+          cat /proc/version
+          echo -n "model: "; cat /proc/device-tree/model 2>/dev/null; echo
+          echo "--- /dev/mmcblk* ---"; ls /dev/mmcblk* 2>/dev/null
+          echo "--- /sys/class/drm ---"; ls /sys/class/drm 2>/dev/null
+          echo "--- modules/regulators ---"; ls /sys/class/regulator 2>/dev/null
+          echo ""
+          exec /bin/sh
+          EOF
+          chmod +x irdir/init
+          cd irdir
+          find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -9 > ../initramfs.cpio.gz
+          cd ..
+          ls -l initramfs.cpio.gz
+
+      - name: 打包 boot.img（两个变体：追加 DTB / 不带 DTB）
+        run: |
+          set -e
+          cp mlinux/arch/arm64/boot/Image.gz ./Image.gz
+          cp mlinux/arch/arm64/boot/dts/qcom/msm8916-vivo-y21l.dtb ./vivo-y21l.dtb
+          python3 .github/mkmainlineboot.py --kernel Image.gz --ramdisk initramfs.cpio.gz \
+            --dtb vivo-y21l.dtb --append-dtb --out boot-mainline-appended.img
+          python3 .github/mkmainlineboot.py --kernel Image.gz --ramdisk initramfs.cpio.gz \
+            --out boot-mainline-plain.img
+          md5sum *.img
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mainline-build
+          path: |
+            Image.gz
+            vivo-y21l.dtb
+            initramfs.cpio.gz
+            boot-mainline-appended.img
+            boot-mainline-plain.img
+            mlinux/build.log
+            mlinux/errors.txt
+          if-no-files-found: warn
