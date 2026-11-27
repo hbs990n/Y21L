@@ -68,3 +68,4 @@ obj-$(CONFIG_QPNP_MISC) += qpnp-misc.o
 obj-$(CONFIG_QCOM_LIQUID_DOCK)	+= qcom_liquid_dock.o
 obj-y				+= qcom/
 obj-$(CONFIG_KLOG_EMMC)	+= klog_emmc.o
+obj-$(CONFIG_KBOOT_FB)	+= kboot_fb.o
