@@ -638,4 +638,12 @@ config KLOG_EMMC
 	  to eMMC LBA 4352 (32KB, outside all partitions) so it survives a
 	  hang and can be read from 9006/EDL mode.
 
+config KBOOT_FB
+	bool "Paint boot progress markers into the LK splash framebuffer (bring-up debug)"
+	default n
+	help
+	  Draw one block per initcall stage directly into the framebuffer
+	  reserved by LK, so boot progress is visible on screen when no
+	  console is available and the kernel hangs before any driver.
+
 endmenu
