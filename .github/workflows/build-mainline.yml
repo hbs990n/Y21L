@@ -7,7 +7,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout (占位仓库，仅为了拿到 .github 下的脚本)
+      - name: Checkout（只为了拿 .github 下的脚本）
         uses: actions/checkout@v4
 
       - name: 安装编译依赖
@@ -16,14 +16,13 @@ jobs:
           sudo apt-get install -y bc bison flex libssl-dev libelf-dev libncurses-dev \
             gcc-aarch64-linux-gnu cpio device-tree-compiler busybox-static xz-utils git
 
-      - name: 拉取 msm8916-mainline 内核（wip/msm8916/7.0 分支）
+      - name: 拉取 msm8916-mainline 内核（wip/msm8916/7.0）
         run: |
           git clone --depth 1 --branch wip/msm8916/7.0 \
             https://github.com/msm8916-mainline/linux.git mlinux
-          cd mlinux
-          git log -1 --oneline
+          git -C mlinux log -1 --oneline
 
-      - name: 配置（msm8916_defconfig + 开显示控制台/initramfs）
+      - name: 配置（msm8916_defconfig + 显示控制台 + initramfs + pstore/ramoops）
         run: |
           cd mlinux
           export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
@@ -39,9 +38,20 @@ jobs:
                          --enable CONFIG_DRM_MSM \
                          --enable CONFIG_FB \
                          --enable CONFIG_FRAMEBUFFER_CONSOLE \
-                         --enable CONFIG_INPUT_EVDEV
+                         --enable CONFIG_INPUT_EVDEV \
+                         --enable CONFIG_PSTORE \
+                         --enable CONFIG_PSTORE_RAM \
+                         --enable CONFIG_PSTORE_CONSOLE \
+                         --enable CONFIG_PSTORE_PMSG \
+                         --enable CONFIG_MMC_SDHCI_MSM \
+                         --enable CONFIG_MMC_BLOCK \
+                         --set-val CONFIG_LOG_BUF_SHIFT 19
           make olddefconfig
-          grep -E "CONFIG_DRM_MSM=|CONFIG_FRAMEBUFFER_CONSOLE=|CONFIG_VT=" .config
+          for k in CONFIG_DRM_MSM CONFIG_FRAMEBUFFER_CONSOLE CONFIG_VT \
+                   CONFIG_PSTORE CONFIG_PSTORE_RAM CONFIG_PSTORE_CONSOLE \
+                   CONFIG_MMC_SDHCI_MSM CONFIG_MMC_BLOCK; do
+            grep -E "^$k=" .config || echo "[warn] $k 未生效"
+          done
 
       - name: 编译内核与设备树
         run: |
@@ -56,10 +66,9 @@ jobs:
             echo "===== 无 error ====="
           fi
           tail -8 build.log
-          ls -l arch/arm64/boot/Image.gz
-          ls -l arch/arm64/boot/dts/qcom/msm8916-vivo-y21l.dtb
+          ls -l arch/arm64/boot/Image.gz arch/arm64/boot/dts/qcom/msm8916-vivo-y21l.dtb
 
-      - name: 制作最小 initramfs（busybox + 屏幕上能看到的 shell）
+      - name: 制作两个 initramfs（crash 探针 / pstore dump）
         run: |
           set -e
           rm -rf irdir && mkdir -p irdir/bin irdir/dev irdir/proc irdir/sys irdir/tmp
@@ -72,32 +81,64 @@ jobs:
           mount -t sysfs sysfs /sys
           mount -t devtmpfs devtmpfs /dev 2>/dev/null
           echo ""
-          echo "======================================"
-          echo "  MAINLINE KERNEL IS ALIVE (Y21L)"
-          echo "======================================"
+          echo "### MAINLINE ALIVE ###"
           cat /proc/version
           echo -n "model: "; cat /proc/device-tree/model 2>/dev/null; echo
-          echo "--- /dev/mmcblk* ---"; ls /dev/mmcblk* 2>/dev/null
-          echo "--- /sys/class/drm ---"; ls /sys/class/drm 2>/dev/null
-          echo "--- modules/regulators ---"; ls /sys/class/regulator 2>/dev/null
-          echo ""
+          ls /dev/mmcblk* 2>/dev/null
+          ls /sys/class/drm 2>/dev/null
           exec /bin/sh
           EOF
           chmod +x irdir/init
-          cd irdir
-          find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -9 > ../initramfs.cpio.gz
-          cd ..
-          ls -l initramfs.cpio.gz
+          (cd irdir && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -9) > initramfs-crash.cpio.gz
 
-      - name: 打包 boot.img（两个变体：追加 DTB / 不带 DTB）
+          rm -rf irdump && cp -a irdir irdump
+          cat > irdump/init <<'EOF'
+          #!/bin/busybox sh
+          /bin/busybox --install -s /bin
+          mount -t proc proc /proc
+          mount -t sysfs sysfs /sys
+          mount -t devtmpfs devtmpfs /dev 2>/dev/null
+          LOG=/tmp/pstore.txt
+          {
+            echo "=== PSTORE DUMP ==="
+            cat /proc/version
+            echo "--- ls /sys/fs/pstore ---"
+            ls -l /sys/fs/pstore 2>&1
+            for f in /sys/fs/pstore/*; do
+              echo "########## $f ##########"
+              cat "$f" 2>&1
+            done
+            echo "=== END ==="
+          } > $LOG 2>&1
+          cat $LOG > /dev/tty0 2>/dev/null
+          D=""
+          for d in /dev/mmcblk0 /dev/mmcblk1 /dev/mmcblk2; do
+            [ -b "$d" ] && { D=$d; break; }
+          done
+          echo "emmc=$D" > /dev/tty0 2>/dev/null
+          if [ -n "$D" ]; then
+            dd if=$LOG of=$D bs=512 seek=4352 conv=notrunc 2>/dev/null
+            sync
+            echo "pstore written to $D LBA4352" > /dev/tty0 2>/dev/null
+          fi
+          echo o > /proc/sysrq-trigger
+          while true; do sleep 3600; done
+          EOF
+          chmod +x irdump/init
+          (cd irdump && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -9) > initramfs-dump.cpio.gz
+          ls -l initramfs-crash.cpio.gz initramfs-dump.cpio.gz
+
+      - name: 打包 boot.img（crash + dump 两套，均追加 DTB）
         run: |
           set -e
           cp mlinux/arch/arm64/boot/Image.gz ./Image.gz
           cp mlinux/arch/arm64/boot/dts/qcom/msm8916-vivo-y21l.dtb ./vivo-y21l.dtb
-          python3 .github/mkmainlineboot.py --kernel Image.gz --ramdisk initramfs.cpio.gz \
-            --dtb vivo-y21l.dtb --append-dtb --out boot-mainline-appended.img
-          python3 .github/mkmainlineboot.py --kernel Image.gz --ramdisk initramfs.cpio.gz \
-            --out boot-mainline-plain.img
+          CM="console=tty0 loglevel=8 ignore_loglevel rw rootwait panic=1"
+          RM="ramoops.mem_address=0x8f000000 ramoops.mem_size=0x100000 ramoops.record_size=0x80000 ramoops.console_size=0x40000 ramoops.ftrace_size=0x10000 ramoops.pmsg_size=0x10000 ramoops.ecc=0"
+          python3 .github/mkmainlineboot.py --kernel Image.gz --ramdisk initramfs-crash.cpio.gz \
+            --dtb vivo-y21l.dtb --append-dtb --cmdline "$CM $RM" --out boot-ml-crash.img
+          python3 .github/mkmainlineboot.py --kernel Image.gz --ramdisk initramfs-dump.cpio.gz \
+            --dtb vivo-y21l.dtb --append-dtb --cmdline "$CM $RM" --out boot-ml-dump.img
           md5sum *.img
 
       - name: 上传产物
@@ -108,9 +149,10 @@ jobs:
           path: |
             Image.gz
             vivo-y21l.dtb
-            initramfs.cpio.gz
-            boot-mainline-appended.img
-            boot-mainline-plain.img
+            initramfs-crash.cpio.gz
+            initramfs-dump.cpio.gz
+            boot-ml-crash.img
+            boot-ml-dump.img
             mlinux/build.log
             mlinux/errors.txt
           if-no-files-found: warn
