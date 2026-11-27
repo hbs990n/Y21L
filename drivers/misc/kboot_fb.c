@@ -29,6 +29,7 @@
  *   9  late_initcall
  */
 
+#include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/init.h>
 #include <linux/types.h>
