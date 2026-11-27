@@ -630,4 +630,12 @@ source "drivers/misc/altera-stapl/Kconfig"
 source "drivers/misc/mei/Kconfig"
 source "drivers/misc/vmw_vmci/Kconfig"
 source "drivers/misc/qcom/Kconfig"
+config KLOG_EMMC
+	bool "Dump kernel printk log to eMMC raw sectors (bring-up debug)"
+	default n
+	help
+	  Capture printk via a console driver and periodically write the log
+	  to eMMC LBA 4352 (32KB, outside all partitions) so it survives a
+	  hang and can be read from 9006/EDL mode.
+
 endmenu
