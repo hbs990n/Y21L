@@ -33,11 +33,14 @@ jobs:
                          --enable CONFIG_DEVTMPFS_MOUNT \
                          --enable CONFIG_VT \
                          --enable CONFIG_VT_CONSOLE \
+                         --enable CONFIG_DUMMY_CONSOLE \
                          --enable CONFIG_DRM \
                          --enable CONFIG_DRM_FBDEV_EMULATION \
-                         --enable CONFIG_DRM_MSM \
+                         --enable CONFIG_DRM_SIMPLEDRM \
                          --enable CONFIG_FB \
+                         --enable CONFIG_FB_SIMPLE \
                          --enable CONFIG_FRAMEBUFFER_CONSOLE \
+                         --enable CONFIG_FRAMEBUFFER_CONSOLE_DETECT_PRIMARY \
                          --enable CONFIG_INPUT_EVDEV \
                          --enable CONFIG_PSTORE \
                          --enable CONFIG_PSTORE_RAM \
@@ -45,13 +48,18 @@ jobs:
                          --enable CONFIG_PSTORE_PMSG \
                          --enable CONFIG_MMC_SDHCI_MSM \
                          --enable CONFIG_MMC_BLOCK \
+                         --disable CONFIG_DRM_MSM \
                          --set-val CONFIG_LOG_BUF_SHIFT 19
           make olddefconfig
-          for k in CONFIG_DRM_MSM CONFIG_FRAMEBUFFER_CONSOLE CONFIG_VT \
+          echo "===== 关键 config 检查 ====="
+          for k in CONFIG_DRM_MSM CONFIG_DRM_SIMPLEDRM CONFIG_FB_SIMPLE \
+                   CONFIG_FRAMEBUFFER_CONSOLE CONFIG_DUMMY_CONSOLE CONFIG_VT \
                    CONFIG_PSTORE CONFIG_PSTORE_RAM CONFIG_PSTORE_CONSOLE \
                    CONFIG_MMC_SDHCI_MSM CONFIG_MMC_BLOCK; do
             grep -E "^$k=" .config || echo "[warn] $k 未生效"
           done
+          echo "===== simplefb 依赖链 ====="
+          grep -E "^(CONFIG_DRM|CONFIG_DRM_SIMPLEDRM|CONFIG_FB|CONFIG_FB_SIMPLE|CONFIG_FB_CFB_FILLRECT|CONFIG_FB_CFB_COPYAREA|CONFIG_FB_CFB_IMAGEBLIT)=" .config || true
 
       - name: 编译内核与设备树
         run: |
@@ -86,6 +94,9 @@ jobs:
           echo -n "model: "; cat /proc/device-tree/model 2>/dev/null; echo
           ls /dev/mmcblk* 2>/dev/null
           ls /sys/class/drm 2>/dev/null
+          echo "### FULL DMESG ###"
+          dmesg > /dev/tty0 2>/dev/null
+          echo "### END DMESG ###"
           exec /bin/sh
           EOF
           chmod +x irdir/init
@@ -100,8 +111,12 @@ jobs:
           mount -t devtmpfs devtmpfs /dev 2>/dev/null
           LOG=/tmp/pstore.txt
           {
-            echo "=== PSTORE DUMP ==="
+            echo "=== DUMP ==="
             cat /proc/version
+            echo "--- device-tree model ---"
+            cat /proc/device-tree/model 2>&1; echo
+            echo "--- full dmesg ---"
+            dmesg 2>&1
             echo "--- ls /sys/fs/pstore ---"
             ls -l /sys/fs/pstore 2>&1
             for f in /sys/fs/pstore/*; do
@@ -133,8 +148,8 @@ jobs:
           set -e
           cp mlinux/arch/arm64/boot/Image.gz ./Image.gz
           cp mlinux/arch/arm64/boot/dts/qcom/msm8916-vivo-y21l.dtb ./vivo-y21l.dtb
-          CM="console=tty0 loglevel=8 ignore_loglevel rw rootwait panic=1"
-          RM="ramoops.mem_address=0x8f000000 ramoops.mem_size=0x100000 ramoops.record_size=0x80000 ramoops.console_size=0x40000 ramoops.ftrace_size=0x10000 ramoops.pmsg_size=0x10000 ramoops.ecc=0"
+          CM="console=tty0 loglevel=8 ignore_loglevel keep_bootcon fbcon=map:0 initcall_debug panic=5 panic_print=0xff lk2nd.pass-simplefb=relocate,autorefresh,xrgb8888"
+          RM=""
           python3 .github/mkmainlineboot.py --kernel Image.gz --ramdisk initramfs-crash.cpio.gz \
             --dtb vivo-y21l.dtb --append-dtb --cmdline "$CM $RM" --out boot-ml-crash.img
           python3 .github/mkmainlineboot.py --kernel Image.gz --ramdisk initramfs-dump.cpio.gz \
