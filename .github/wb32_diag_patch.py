@@ -36,6 +36,7 @@ Idempotent: re-running does nothing if the marker is present.
 Input: path to the mlinux32 kernel tree.
 """
 import os
+import re
 import sys
 
 ROOT = sys.argv[1] if len(sys.argv) > 1 else 'mlinux32'
@@ -55,6 +56,7 @@ HELPERS = r'''
 /* ---- WB32 DDR black-box helpers (injected by wb32_diag_patch.py) ---- */
 #include <linux/export.h>
 #include <asm/io.h>
+#include <asm/barrier.h>
 #include <asm/cacheflush.h>
 static int wb32_ddr_ready;
 
