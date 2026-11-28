@@ -36,6 +36,12 @@ jobs:
           python3 .github/mainline32_patch.py mlinux32
           echo "===== DTS wrapper ====="
           cat mlinux32/arch/arm/boot/dts/qcom/qcom-msm8916-vivo-y21l.dts
+
+      - name: 注入 WB32 细粒度启动探针（DDR + ramoops 双通道）
+        run: |
+          python3 .github/probe32_patch.py mlinux32
+          echo "===== probe sites ====="
+          grep -n 'wb32_mark(0x9f\|wb32_level(level)' mlinux32/init/main.c
           echo "===== Makefile entry ====="
           grep -n "qcom-msm8916-vivo-y21l.dtb" mlinux32/arch/arm/boot/dts/qcom/Makefile
           echo "===== defconfig tail ====="
@@ -138,7 +144,7 @@ jobs:
           set -e
           cp mlinux32/arch/arm/boot/zImage ./zImage
           cp mlinux32/arch/arm/boot/dts/qcom/qcom-msm8916-vivo-y21l.dtb ./vivo-y21l-32.dtb
-          CM="console=tty0 loglevel=8 ignore_loglevel keep_bootcon fbcon=map:0 panic=5 panic_print=0xff lk2nd.pass-simplefb=autorefresh,xrgb8888 lk2nd.pass-ramoops"
+          CM="console=tty0 loglevel=8 ignore_loglevel initcall_debug keep_bootcon fbcon=map:0 panic=5 panic_print=0xff lk2nd.pass-simplefb=autorefresh,xrgb8888 lk2nd.pass-ramoops"
           python3 .github/mkboot32.py --kernel zImage --ramdisk initramfs-crash.cpio.gz \
             --dtb vivo-y21l-32.dtb --append-dtb --cmdline "$CM" --out boot-ml32-crash.img
           md5sum *.img
