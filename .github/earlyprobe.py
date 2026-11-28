@@ -4,8 +4,15 @@
 用途：内核若在 C 代码之前就挂，屏幕不会有任何变化；只要能进入 start_kernel，
 整屏立刻变绿（依赖 lk2nd 的 MDP autorefresh，不需要任何内核驱动）。
 另外把 0xE7A10001 写到 0x9ff00000，lk2nd 可用 `oem debug readl` 读回。
+
+注意：start_kernel 的定义是跨行的——
+    asmlinkage __visible __init __no_sanitize_address __noreturn __no_stack_protector
+    void start_kernel(void)
+    {
+如果插在 "void start_kernel(void)" 之前，上面那行属性（含 __noreturn）会粘到
+探针函数上，导致 start_kernel 后续代码被当作不可达整体删除，内核进 C 就崩。
+因此必须插在属性行之前。
 """
-import re
 import sys
 
 root = sys.argv[1] if len(sys.argv) > 1 else 'mlinux'
@@ -16,7 +23,7 @@ if 'et_probe' in s:
     print('probe already present')
     sys.exit(0)
 
-probe = r'''
+probe = '''
 /* ---- early probe (injected by earlyprobe.py) ---- */
 #include <asm/memory.h>
 static void et_probe(unsigned int v)
@@ -29,19 +36,47 @@ static void et_probe(unsigned int v)
 }
 '''
 
-pat = re.compile(r'\n(asmlinkage __visible void __init [^\n]*start_kernel\(void\)\n\{)')
-m = pat.search(s)
-if not m:
-    pat2 = re.compile(r'\n([^\n]*\bstart_kernel\(void\)\n\{)')
-    m = pat2.search(s)
-if not m:
+lines = s.split('\n')
+
+# 1) 找到 start_kernel 的定义行（排除声明行，声明带分号）
+idx = None
+for i, l in enumerate(lines):
+    if 'start_kernel(void)' in l and ';' not in l:
+        idx = i
+        break
+if idx is None:
     print('ERROR: start_kernel definition not found')
-    print('--- 可能的定义行 ---')
-    for line in s.splitlines():
-        if 'start_kernel' in line:
-            print(repr(line))
     sys.exit(1)
 
-s = s[:m.start()] + '\n' + probe + m.group(1) + '\n\tet_probe(0xE7A10001);' + s[m.end():]
-open(p, 'w').write(s)
-print('probe injected into init/main.c')
+# 2) 向上回溯属性行 / 返回类型说明行
+j = idx
+while j > 0:
+    prev = lines[j - 1].strip()
+    if prev.startswith('__') or 'asmlinkage' in prev or prev.endswith('\\'):
+        j -= 1
+    else:
+        break
+print('attr lines %d..%d: %r' % (j, idx - 1, lines[j:idx]))
+
+# 3) 在属性行之前插入探针定义
+lines = lines[:j] + probe.split('\n') + lines[j:]
+
+# 4) 重新定位函数体开括号，插入调用
+idx = None
+for i, l in enumerate(lines):
+    if 'start_kernel(void)' in l and ';' not in l:
+        idx = i
+        break
+k = None
+for i in range(idx, min(idx + 5, len(lines))):
+    if lines[i].strip() == '{':
+        k = i
+        break
+if k is None:
+    print('ERROR: opening brace of start_kernel not found')
+    sys.exit(1)
+
+lines = lines[:k + 1] + ['\tet_probe(0xE7A10001);'] + lines[k + 1:]
+
+open(p, 'w').write('\n'.join(lines))
+print('probe injected at line %d (call at %d)' % (j, k + 1))
