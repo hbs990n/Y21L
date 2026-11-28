@@ -65,6 +65,13 @@ jobs:
           grep -n "WB_LOGDUMP" lk2nd/app/aboot/aboot.c | head -5
           grep -n -B2 -A1 "wb_logdump_flush();" lk2nd/app/aboot/aboot.c | head -8
 
+      - name: 打补丁（fastboot 收发诊断日志 + 3s 超时固化）
+        run: |
+          python3 .github/lk_fastboot_diag_patch.py lk2nd
+          grep -n "WB_FB_DIAG" lk2nd/app/aboot/fastboot.c | head -3
+          grep -n "event_wait_timeout" lk2nd/app/aboot/fastboot.c | head -5
+          grep -n "wb_fb_dump_logs" lk2nd/app/aboot/fastboot.c | head -5
+
       - name: 编译 lk1st（vivo,pd1419）
         run: |
           set -o pipefail
