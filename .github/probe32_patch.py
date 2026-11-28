@@ -62,12 +62,17 @@ STAGE_OFF = {low: off for (_, off, low, _) in STAGES}
 
 
 PROBE_HELPER = r'''
-/* ---- WB32 fine-grained boot probes (injected by probe32_patch.py) ---- */
-#include <asm/memory.h>
+/* ---- WB32 fine-grained boot probes (injected by probe32_patch.py) ----
+ * printk-only.  A raw DDR write through __va(phys) is NOT safe at
+ * start_kernel entry: paging_init() has not run yet, so lowmem is not
+ * fully mapped and dereferencing __va(0x9f000100) triggers a data abort,
+ * killing the kernel before any console output (observed 2026-11-28).
+ * ramoops captures every pr_err line, so the printk channel alone gives
+ * full stage + timestamp information.
+ */
 static void __init wb32_mark(unsigned long phys, unsigned int magic, const char *tag)
 {
-	volatile unsigned int *p = (volatile unsigned int *)__va(phys);
-	*p = magic;
+	(void)phys;
 	pr_err("WB32:%s=0x%08x\n", tag, magic);
 }
 '''
@@ -200,9 +205,6 @@ def main():
         '\nvoid __init wb32_level(int level);\n'
         'void __init wb32_level(int level)\n'
         '{\n'
-        '\tvolatile unsigned int *p =\n'
-        '\t\t(volatile unsigned int *)__va(0x9f000160UL);\n'
-        '\t*p = 0xA1000020UL | (unsigned int)level;\n'
         '\tpr_err("WB32:initcall_level=%d\\n", level);\n'
         '}\n'
     )
