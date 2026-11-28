@@ -1,0 +1,85 @@
+name: build-lk2nd
+
+# 单独编译 lk2nd（msm8916），不碰内核。
+# 源码：msm8916-mainline/lk2nd，浅克隆到 .github/lk2nd-version.txt 里钉住的 tag。
+# 产物：lk2nd-msm8916-wb.img（本地打过补丁的版本）
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'lk2nd git ref（默认用 .github/lk2nd-version.txt）'
+        required: false
+        default: ''
+  push:
+    paths:
+      - '.github/workflows/build-lk2nd.yml'
+      - '.github/lk2nd_patch.py'
+      - '.github/lk2nd-version.txt'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout（只为拿 .github 下的脚本）
+        uses: actions/checkout@v4
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-arm-none-eabi libnewlib-arm-none-eabi \
+            device-tree-compiler libfdt-dev \
+            build-essential git python3
+          arm-none-eabi-gcc --version | head -1
+          dtc --version
+
+      - name: 浅克隆 lk2nd（钉版本）
+        id: src
+        run: |
+          set -e
+          REF="${{ github.event.inputs.ref }}"
+          if [ -z "$REF" ]; then REF="$(tr -d ' \r\n' < .github/lk2nd-version.txt)"; fi
+          echo "ref=$REF" >> $GITHUB_OUTPUT
+          rm -rf lk2nd
+          git clone --depth 1 --branch "$REF" https://github.com/msm8916-mainline/lk2nd.git lk2nd
+          cd lk2nd
+          echo "commit=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+          echo "== HEAD: $(git rev-parse --short HEAD) $(git log -1 --format=%s)"
+
+      - name: 打补丁
+        run: |
+          python3 .github/lk2nd_patch.py lk2nd
+          grep -n "LK_LOG_BUF_SIZE" lk2nd/platform/msm_shared/debug.c | head -5
+
+      - name: 编译 lk2nd
+        run: |
+          set -o pipefail
+          cd lk2nd
+          VER="wb-${{ steps.src.outputs.ref }}-$(date -u +%m%d%H%M)"
+          make -j"$(nproc)" \
+            TOOLCHAIN_PREFIX=arm-none-eabi- \
+            LK2ND_VERSION="$VER" \
+            lk2nd-msm8916 2>&1 | tee build.log
+          echo "== 产物:"
+          ls -l build-lk2nd-msm8916/
+          cp build-lk2nd-msm8916/lk2nd.img ../lk2nd-msm8916-wb.img
+          ls -l ../lk2nd-msm8916-wb.img
+          echo "== 校验 ANDROID! 头:"
+          head -c 8 ../lk2nd-msm8916-wb.img | od -c | head -2
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: lk2nd-build
+          path: |
+            lk2nd-msm8916-wb.img
+            lk2nd/build.log
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 摘要
+        run: |
+          echo "### lk2nd 编译结果" >> $GITHUB_STEP_SUMMARY
+          echo "- ref: \`${{ steps.src.outputs.ref }}\` @ \`${{ steps.src.outputs.commit }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- 镜像: $(stat -c%s lk2nd-msm8916-wb.img) 字节" >> $GITHUB_STEP_SUMMARY
