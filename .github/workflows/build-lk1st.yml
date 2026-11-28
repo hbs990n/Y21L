@@ -1,0 +1,116 @@
+name: build-lk1st
+
+# 编译一级引导 lk1st（替换 aboot 分区用），专为 Y23L / vivo,pd1419。
+# 源码：msm8916-mainline/lk2nd，浅克隆到 .github/lk2nd-version.txt 钉住的 tag。
+# DTB：lk2nd 源码自带的 msm8916-vivo-cdp-1.dts，内含 vivo,pd1419 节点
+#      （model = "Vivo Y23L / Y623 / Y923"，面板 nt35510s / orise8012a，触摸 gt928）。
+# 产物：
+#   lk1st-pd1419.bin        裸二进制（secure boot 关闭时可直接刷 aboot）
+#   lk1st-pd1419.elf        带符号 ELF
+#   lk1st-pd1419-test-signed.mbn  qtestsign 测试签名（保留备用）
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'lk2nd git ref（默认用 .github/lk2nd-version.txt）'
+        required: false
+        default: ''
+      panel:
+        description: '面板（Y23L 实测为 nt35510s_fwvga_cmd）'
+        required: false
+        default: 'nt35510s_fwvga_cmd'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout（只为拿 .github 下的脚本）
+        uses: actions/checkout@v4
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-arm-none-eabi libnewlib-arm-none-eabi \
+            device-tree-compiler libfdt-dev \
+            build-essential git python3 python3-pip
+          arm-none-eabi-gcc --version | head -1
+          dtc --version
+          python3 -m pip install --quiet cryptography
+
+      - name: 浅克隆 lk2nd（钉版本）
+        id: src
+        run: |
+          set -e
+          REF="${{ github.event.inputs.ref }}"
+          if [ -z "$REF" ]; then REF="$(tr -d ' \r\n' < .github/lk2nd-version.txt)"; fi
+          echo "ref=$REF" >> $GITHUB_OUTPUT
+          rm -rf lk2nd
+          git clone --depth 1 --branch "$REF" https://github.com/msm8916-mainline/lk2nd.git lk2nd
+          cd lk2nd
+          echo "commit=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+          echo "== HEAD: $(git rev-parse --short HEAD) $(git log -1 --format=%s)"
+          echo "== pd1419 条目确认:"
+          grep -n -A4 'vivo-pd1419' lk2nd/device/dts/msm8916/msm8916-vivo-cdp-1.dts | head -8
+
+      - name: 打补丁（日志环 4K->64K）
+        run: |
+          python3 .github/lk2nd_patch.py lk2nd
+          grep -n "LK_LOG_BUF_SIZE" lk2nd/platform/msm_shared/debug.c | head -5
+
+      - name: 编译 lk1st（vivo,pd1419）
+        run: |
+          set -o pipefail
+          cd lk2nd
+          PANEL="${{ github.event.inputs.panel }}"
+          [ -z "$PANEL" ] && PANEL=nt35510s_fwvga_cmd
+          VER="wb-lk1st-pd1419-$(date -u +%m%d%H%M)"
+          echo "== PANEL=$PANEL"
+          make -j"$(nproc)" \
+            TOOLCHAIN_PREFIX=arm-none-eabi- \
+            LK2ND_VERSION="$VER" \
+            LK2ND_DISPLAY="$PANEL" \
+            LK2ND_BUNDLE_DTB=msm8916-vivo-cdp-1.dtb \
+            LK2ND_COMPATIBLE=vivo,pd1419 \
+            lk1st-msm8916 2>&1 | tee build-lk1st.log
+          echo "== 产物目录:"
+          ls -l build-lk1st-msm8916/
+          cd ..
+          cp lk2nd/build-lk1st-msm8916/lk.bin lk1st-pd1419.bin
+          cp lk2nd/build-lk1st-msm8916/lk.elf lk1st-pd1419.elf
+          echo "== 校验:"
+          ls -l lk1st-pd1419.bin lk1st-pd1419.elf
+          strings lk1st-pd1419.bin | grep -iE 'vivo,pd1419|pd1419|nt35510' | head -10 || true
+
+      - name: 生成测试签名镜像（备用）
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          git clone --depth 1 https://github.com/msm8916-mainline/qtestsign.git qtestsign
+          cd qtestsign
+          python3 -m pip install --quiet .
+          ./qtestsign.py aboot ../lk1st-pd1419.elf
+          ls -l ../lk1st-pd1419-test-signed.mbn 2>/dev/null || \
+            cp lk1st-pd1419-test-signed.mbn ../lk1st-pd1419-test-signed.mbn
+          ls -l ../lk1st-pd1419-test-signed.mbn
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: lk1st-pd1419-build
+          path: |
+            lk1st-pd1419.bin
+            lk1st-pd1419.elf
+            lk1st-pd1419-test-signed.mbn
+            lk2nd/build-lk1st.log
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 摘要
+        run: |
+          echo "### lk1st (vivo,pd1419) 编译结果" >> $GITHUB_STEP_SUMMARY
+          echo "- ref: \`${{ steps.src.outputs.ref }}\` @ \`${{ steps.src.outputs.commit }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- 面板: \`${{ github.event.inputs.panel || 'nt35510s_fwvga_cmd' }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- bin: $(stat -c%s lk1st-pd1419.bin) 字节" >> $GITHUB_STEP_SUMMARY
+          echo "- elf: $(stat -c%s lk1st-pd1419.elf) 字节" >> $GITHUB_STEP_SUMMARY
