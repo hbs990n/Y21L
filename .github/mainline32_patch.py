@@ -38,7 +38,21 @@ def patch(root):
     dts = os.path.join(dts_dir, "qcom-msm8916-vivo-y21l.dts")
     body = ("// SPDX-License-Identifier: GPL-2.0-only\n"
             '#include "arm64/qcom/msm8916-vivo-y21l.dts"\n'
-            '#include "qcom-msm8916-smp.dtsi"\n')
+            '#include "qcom-msm8916-smp.dtsi"\n'
+            "\n"
+            "/* Reserve a tiny DDR window for the WB32 black-box probes.\n"
+            " * 0x9f000000 is normally usable RAM, so without this the kernel\n"
+            " * allocates/reuses the page and corrupts (or is corrupted by)\n"
+            " * the probe words.  Keep the linear map (no no-map) so the\n"
+            " * kernel-side __va() writes still work.\n"
+            " */\n"
+            "/ {\n"
+            "\treserved-memory {\n"
+            "\t\twb32_diag: wb32-diag@9f000000 {\n"
+            "\t\t\treg = <0x0 0x9f000000 0x0 0x1000>;\n"
+            "\t\t};\n"
+            "\t};\n"
+            "};\n")
     with open(dts, "w") as f:
         f.write(body)
     print("[patch32] DTS written: " + dts)
