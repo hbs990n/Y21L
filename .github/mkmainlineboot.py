@@ -9,8 +9,8 @@ import argparse, struct, os, hashlib
 
 PAGE = 2048
 BASE = 0x80000000
-KERNEL_OFF = 0x00080000
-RAMDISK_OFF = 0x02000000
+KERNEL_OFF = 0x00200000          # arm64 Image 要求 2MB 对齐（0x80080000 不是）
+RAMDISK_OFF = 0x04000000         # 0x84000000，避免和 30MB 级 Image 重叠
 TAGS_OFF = 0x00000100
 
 
@@ -22,12 +22,18 @@ def build(kernel, ramdisk, cmdline, dtb=None, append_dtb=False):
     k = kernel
     if append_dtb and dtb:
         k = kernel + dtb
+    # kernel 与 ramdisk 不能重叠：ramdisk 至少放在 kernel 末尾再隔 1MB，且 2MB 对齐
+    kaddr = BASE + KERNEL_OFF
+    raddr = BASE + RAMDISK_OFF
+    need = ((kaddr + len(k) + 0x100000 + 0x1FFFFF) // 0x200000) * 0x200000
+    if need > raddr:
+        raddr = need
     hdr = bytearray(PAGE)
     hdr[0:8] = b'ANDROID!'
     struct.pack_into('<I', hdr, 0x08, len(k))
-    struct.pack_into('<I', hdr, 0x0C, BASE + KERNEL_OFF)
+    struct.pack_into('<I', hdr, 0x0C, kaddr)
     struct.pack_into('<I', hdr, 0x10, len(ramdisk))
-    struct.pack_into('<I', hdr, 0x14, BASE + RAMDISK_OFF)
+    struct.pack_into('<I', hdr, 0x14, raddr)
     struct.pack_into('<I', hdr, 0x18, 0)
     struct.pack_into('<I', hdr, 0x1C, 0)
     struct.pack_into('<I', hdr, 0x20, BASE + TAGS_OFF)
