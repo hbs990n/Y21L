@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""给 lk2nd/lk1st 的 fastboot 收发路径加诊断日志（v3 纯日志版）。
+"""给 lk2nd/lk1st 的 fastboot 收发路径加诊断日志（v4 = v3 纯日志 + 看门狗落盘）。
+
+v4 新增：独立线程每 2s 把 DDR 日志环固化到 apanic 槽 159（magic 'WBWD'）。
+  v3 的日志只在 DDR 环里，卡在 fastboot 不跳内核 -> logdump 不触发 -> 重启丢日志；
+  且卡死后 fastboot 命令通道死，`oem log` 也读不到。看门狗在独立线程上下文写
+  mmc（不在 USB 回调），不与 event_wait 状态机交互，卡死时最后一份日志留在 apanic，
+  进 9008 用 edl.py r apanic 读出按 magic 搜 'WBWD' 即可看到崩溃现场。
 
 v3 设计原则：**绝不改变同步逻辑，绝不在 USB 上下文做 mmc 写**。
   - txn_done 是 EVENT_FLAG_AUTOUNSIGNAL 事件；一旦 event_wait_timeout 超时返回，
@@ -20,7 +26,7 @@ import sys
 
 root = sys.argv[1] if len(sys.argv) > 1 else 'lk2nd'
 fails = []
-TAG = 'WB_FB_DIAG3'
+TAG = 'WB_FB_DIAG4'
 
 
 def patch(relpath, transforms, tag):
@@ -51,7 +57,10 @@ fb_transforms = []
 fb_transforms.append(('marker',
     '#include "fastboot.h"\n',
     '#include "fastboot.h"\n\n'
-    '/* WB_FB_DIAG3: 纯日志版，不改同步、不在 USB 上下文做 mmc 写 */\n'))
+    '#include <mmc.h>\n'
+    '#include <partition_parser.h>\n'
+    '#include <malloc.h>\n\n'
+    '/* WB_FB_DIAG4: 纯日志 + 看门狗落盘，不改同步、不在 USB 回调做 mmc 写 */\n'))
 
 # 注意：req_complete() 不打日志（回调上下文 dprintf 会死锁，v1 已证实）。
 # 注意：event_wait(&txn_done) 原样保留，绝不改成 event_wait_timeout。
@@ -262,7 +271,81 @@ fb_transforms.append(('loop_cmd',
     '\t\tdprintf(ALWAYS, "WB_FB: CMD %s state=%u dl=%u\\n",\n'
     '\t\t\t(const char *)buffer, fastboot_state, download_size);\n'))
 
-patch(FB, fb_transforms, 'P-fb-diag-v3')
+# ---- v4 看门狗：独立线程周期性把日志环固化到 apanic 槽 159 ----
+WB_WATCHDOG = r'''
+/* WB_WATCHDOG v4: 独立线程周期性把 DDR 日志环固化到 apanic 槽 159。
+ * 不碰 USB 同步逻辑、不在 USB 回调上下文写 mmc。卡死后从 9008 读 apanic，
+ * 按 magic 'WBWD' 定位槽 159 即最后一份崩溃现场日志。 */
+extern unsigned int log_copy(void *dst);
+
+#define WB_WD_SLOT     159
+#define WB_WD_MAGIC    0x44574257  /* "WBWD" little-endian */
+
+static void wb_watchdog_thread(void *arg)
+{
+	int idx;
+	unsigned long long ptn, base;
+	unsigned char *buf = NULL, *slot = NULL;
+	unsigned len, csum, i;
+
+	idx = partition_get_index("apanic");
+	if (idx < 0)
+		return;
+	ptn = partition_get_offset(idx);
+	if (!ptn)
+		return;
+	mmc_set_lun(partition_get_lun(idx));
+
+	buf = memalign(CACHE_LINE, 65536);
+	slot = memalign(CACHE_LINE, 65536);
+	if (!buf || !slot)
+		goto out;
+
+	for (;;) {
+		thread_sleep(2000);
+		memset(buf, 0, 65536);
+		len = log_copy(buf + 16);
+		if (len < 4)
+			continue;
+		if (len > 65536 - 16)
+			len = 65536 - 16;
+
+		memset(slot, 0, 65536);
+		*(unsigned int *)slot = WB_WD_MAGIC;
+		*(unsigned int *)(slot + 4) = len;
+		csum = 0;
+		for (i = 0; i < len; i++)
+			csum += buf[16 + i];
+		*(unsigned int *)(slot + 8) = csum;
+		memcpy(slot + 16, buf + 16, len);
+
+		base = ptn + (unsigned long long)WB_WD_SLOT * 65536;
+		mmc_write(base, 65536, slot);
+	}
+out:
+	if (buf) free(buf);
+	if (slot) free(slot);
+}
+
+'''
+
+fb_transforms.append(('wd_func',
+    'int fastboot_init(void *base, unsigned size)\n'
+    '{\n',
+    WB_WATCHDOG +
+    'int fastboot_init(void *base, unsigned size)\n'
+    '{\n'))
+
+fb_transforms.append(('wd_start',
+    '\tusb_if.udc_start();\n\n\treturn 0;\n',
+    '\t/* WB_WATCHDOG v4: 启动日志固化看门狗（独立线程，不碰 USB 收发） */\n'
+    '\tthr = thread_create("wb_watchdog", wb_watchdog_thread, 0,\n'
+    '\t\tDEFAULT_PRIORITY, DEFAULT_STACK_SIZE);\n'
+    '\tif (thr)\n'
+    '\t\tthread_resume(thr);\n\n'
+    '\tusb_if.udc_start();\n\n\treturn 0;\n'))
+
+patch(FB, fb_transforms, 'P-fb-diag-v4')
 
 if fails:
     for f in fails:
