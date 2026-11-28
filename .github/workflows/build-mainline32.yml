@@ -52,7 +52,9 @@ jobs:
           cd mlinux32
           export ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf-
           make msm8916_defconfig
-          scripts/config --enable CONFIG_BLK_DEV_INITRD \
+          scripts/config --enable CONFIG_BINFMT_ELF \
+                         --enable CONFIG_BINFMT_SCRIPT \
+                         --enable CONFIG_BLK_DEV_INITRD \
                          --enable CONFIG_RD_GZIP \
                          --enable CONFIG_DEVTMPFS \
                          --enable CONFIG_DEVTMPFS_MOUNT \
@@ -77,7 +79,8 @@ jobs:
                          --set-val CONFIG_LOG_BUF_SHIFT 19
           make olddefconfig
           echo "===== 关键 config 检查 ====="
-          for k in CONFIG_DRM_MSM CONFIG_DRM_SIMPLEDRM CONFIG_FB_SIMPLE \
+          for k in CONFIG_BINFMT_ELF CONFIG_BINFMT_SCRIPT CONFIG_DRM_MSM \
+                   CONFIG_DRM_SIMPLEDRM CONFIG_FB_SIMPLE \
                    CONFIG_FRAMEBUFFER_CONSOLE CONFIG_DUMMY_CONSOLE CONFIG_VT \
                    CONFIG_PSTORE CONFIG_PSTORE_RAM CONFIG_PSTORE_CONSOLE \
                    CONFIG_MMC_SDHCI_MSM CONFIG_MMC_BLOCK; do
