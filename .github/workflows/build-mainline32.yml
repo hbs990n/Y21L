@@ -47,6 +47,11 @@ jobs:
           echo "===== defconfig tail ====="
           tail -8 mlinux32/arch/arm/configs/msm8916_defconfig
 
+      - name: 注入 WB32 kernel-log-to-eMMC 探针（定时写 reserved 分区，断电不丢）
+        run: |
+          python3 .github/wb32_klog_patch.py mlinux32
+          grep -n 'WB32_KLOG' mlinux32/init/main.c | head -20
+
       - name: 配置（console + framebuffer + pstore + mmc）
         run: |
           cd mlinux32
