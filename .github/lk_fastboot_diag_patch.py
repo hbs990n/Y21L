@@ -281,7 +281,7 @@ extern unsigned int log_copy(void *dst);
 #define WB_WD_SLOT     159
 #define WB_WD_MAGIC    0x44574257  /* "WBWD" little-endian */
 
-static void wb_watchdog_thread(void *arg)
+static int wb_watchdog_thread(void *arg)
 {
 	int idx;
 	unsigned long long ptn, base;
@@ -290,10 +290,10 @@ static void wb_watchdog_thread(void *arg)
 
 	idx = partition_get_index("apanic");
 	if (idx < 0)
-		return;
+		return -1;
 	ptn = partition_get_offset(idx);
 	if (!ptn)
-		return;
+		return -1;
 	mmc_set_lun(partition_get_lun(idx));
 
 	buf = memalign(CACHE_LINE, 65536);
@@ -325,6 +325,7 @@ static void wb_watchdog_thread(void *arg)
 out:
 	if (buf) free(buf);
 	if (slot) free(slot);
+	return 0;
 }
 
 '''
