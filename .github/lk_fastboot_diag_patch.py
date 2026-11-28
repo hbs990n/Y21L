@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""给 lk2nd/lk1st 的 fastboot 大包收发路径加诊断日志 + 超时自动固化日志。
+"""给 lk2nd/lk1st 的 fastboot 收发路径加诊断日志（v3 纯日志版）。
 
-v2（安全版）相对 v1 的修复：
-  - **删除 req_complete() 里的 dprintf**：USB 完成回调上下文打日志会死锁，
-    txn_done 永远不 signal，导致连 getvar 都超时（v1 实测回归）。
-  - chunk 日志降频：每 64KB 一条，避免 7.7MB 镜像产生 15000 行日志把 UART 拖垮。
-  - 保留 event_wait_timeout(3s) + 失败时 wb_fb_dump_logs()：
-    大包卡死时单线程挂起，oem log 读不到，只能靠超时把日志固化到 apanic。
+v3 设计原则：**绝不改变同步逻辑，绝不在 USB 上下文做 mmc 写**。
+  - txn_done 是 EVENT_FLAG_AUTOUNSIGNAL 事件；一旦 event_wait_timeout 超时返回，
+    AUTOUNSIGNAL 的信号语义会错位，req_complete 后续 signal 残留，整个状态机崩坏。
+    v1/v2 用 event_wait_timeout(3000) 导致连 getvar 都挂，已证实。
+    => v3 完全保留原始 event_wait(&txn_done)。
+  - v1/v2 在失败分支调 wb_fb_dump_logs()（内部 mmc_write 128KB），在 USB 收发
+    上下文里做 mmc 写极危险，也是卡死诱因之一 => v3 全部去掉。
+  - chunk 日志每 64KB 一条（7.7MB≈118 行），避免 UART 拖垮。
 
-其余只在线程上下文打日志：cmd_download / fastboot_ack / 命令循环 /
-hsusb_usb_read/write 的 ENTER 与错误分支。
+只在线程上下文打日志：cmd_download / fastboot_ack / 命令循环 /
+hsusb_usb_read/write 的 ENTER 与失败分支。
 
 用法: python3 lk_fastboot_diag_patch.py <lk2nd源码根目录>
 """
@@ -18,6 +20,7 @@ import sys
 
 root = sys.argv[1] if len(sys.argv) > 1 else 'lk2nd'
 fails = []
+TAG = 'WB_FB_DIAG3'
 
 
 def patch(relpath, transforms, tag):
@@ -26,7 +29,7 @@ def patch(relpath, transforms, tag):
         fails.append('%s: 文件不存在 %s' % (tag, relpath))
         return
     s = open(p).read()
-    if 'WB_FB_DIAG' in s:
+    if TAG in s:
         print('%s: 已打过（幂等跳过） %s' % (tag, relpath))
         return
     orig = s
@@ -42,18 +45,16 @@ def patch(relpath, transforms, tag):
 
 
 FB = 'app/aboot/fastboot.c'
-AB = 'app/aboot/aboot.c'
 
-# ---------------------------------------------------------------- fastboot.c
 fb_transforms = []
 
-fb_transforms.append(('extern',
+fb_transforms.append(('marker',
     '#include "fastboot.h"\n',
     '#include "fastboot.h"\n\n'
-    '/* WB_FB_DIAG */\n'
-    'extern void wb_fb_dump_logs(void);\n'))
+    '/* WB_FB_DIAG3: 纯日志版，不改同步、不在 USB 上下文做 mmc 写 */\n'))
 
-# 注意：故意不打 req_complete()。回调上下文 dprintf 会死锁（v1 已证实）。
+# 注意：req_complete() 不打日志（回调上下文 dprintf 会死锁，v1 已证实）。
+# 注意：event_wait(&txn_done) 原样保留，绝不改成 event_wait_timeout。
 
 fb_transforms.append(('read_enter',
     'static int hsusb_usb_read(void *_buf, unsigned len)\n'
@@ -83,13 +84,8 @@ fb_transforms.append(('read_loop',
     '\t\t\tdprintf(CRITICAL, "WB_FB: read queue FAIL r=%d done=%u\\n", r, wb_done);\n'
     '\t\t\tgoto oops;\n'
     '\t\t}\n'
-    '\t\tif (event_wait_timeout(&txn_done, 3000) != 0) {\n'
-    '\t\t\tdprintf(CRITICAL, "WB_FB: read TIMEOUT done=%u xfer=%u left=%u\\n",\n'
-    '\t\t\t\twb_done, xfer, len);\n'
-    '\t\t\tfastboot_state = STATE_ERROR;\n'
-    '\t\t\twb_fb_dump_logs();\n'
-    '\t\t\treturn -1;\n'
-    '\t\t}\n'
+    '\t\tevent_wait(&txn_done);\n'
+    '\n'
     '\t\tif (txn_status < 0) {\n'
     '\t\t\tdprintf(CRITICAL, "WB_FB: read txn FAIL status=%d done=%u\\n",\n'
     '\t\t\t\ttxn_status, wb_done);\n'
@@ -124,7 +120,6 @@ fb_transforms.append(('read_oops',
     '\tfastboot_state = STATE_ERROR;\n'
     '\tdprintf(CRITICAL, "WB_FB: read OOPS done=%u left=%u state=%u\\n",\n'
     '\t\twb_done, len, fastboot_state);\n'
-    '\twb_fb_dump_logs();\n'
     '\treturn -1;\n'
     '}\n'
     '\n'
@@ -157,13 +152,7 @@ fb_transforms.append(('write_loop',
     '\t\t\tdprintf(CRITICAL, "WB_FB: write queue FAIL r=%d done=%u\\n", r, wb_done);\n'
     '\t\t\tgoto oops;\n'
     '\t\t}\n'
-    '\t\tif (event_wait_timeout(&txn_done, 3000) != 0) {\n'
-    '\t\t\tdprintf(CRITICAL, "WB_FB: write TIMEOUT done=%u xfer=%u left=%u\\n",\n'
-    '\t\t\t\twb_done, xfer, len);\n'
-    '\t\t\tfastboot_state = STATE_ERROR;\n'
-    '\t\t\twb_fb_dump_logs();\n'
-    '\t\t\treturn -1;\n'
-    '\t\t}\n'
+    '\t\tevent_wait(&txn_done);\n'
     '\t\tif (txn_status < 0) {\n'
     '\t\t\tdprintf(CRITICAL, "WB_FB: write txn FAIL status=%d done=%u\\n",\n'
     '\t\t\t\ttxn_status, wb_done);\n'
@@ -198,7 +187,6 @@ fb_transforms.append(('write_oops',
     '\tfastboot_state = STATE_ERROR;\n'
     '\tdprintf(CRITICAL, "WB_FB: write OOPS done=%u left=%u state=%u\\n",\n'
     '\t\twb_done, len, fastboot_state);\n'
-    '\twb_fb_dump_logs();\n'
     '\treturn -1;\n'
     '}\n'
     '\n'
@@ -248,7 +236,6 @@ fb_transforms.append(('download_flow',
     '\tdprintf(ALWAYS, "WB_FB: download SEND-DATA %s\\n", response);\n'
     '\tif (usb_if.usb_write(response, strlen((const char *)response)) < 0) {\n'
     '\t\tdprintf(CRITICAL, "WB_FB: download DATA write failed\\n");\n'
-    '\t\twb_fb_dump_logs();\n'
     '\t\treturn;\n'
     '\t}\n'
     '\tdprintf(ALWAYS, "WB_FB: download DATA sent, reading payload\\n");\n'
@@ -263,7 +250,6 @@ fb_transforms.append(('download_flow',
     '\tif ((r < 0) || ((unsigned) r != len)) {\n'
     '\t\tfastboot_state = STATE_ERROR;\n'
     '\t\tdprintf(CRITICAL, "WB_FB: download FAIL r=%d len=%u\\n", r, len);\n'
-    '\t\twb_fb_dump_logs();\n'
     '\t\treturn;\n'
     '\t}\n'
     '\tdownload_size = len;\n'
@@ -276,18 +262,7 @@ fb_transforms.append(('loop_cmd',
     '\t\tdprintf(ALWAYS, "WB_FB: CMD %s state=%u dl=%u\\n",\n'
     '\t\t\t(const char *)buffer, fastboot_state, download_size);\n'))
 
-patch(FB, fb_transforms, 'P-fb-diag-fastboot')
-
-# ------------------------------------------------------------------- aboot.c
-ab_transforms = [('wrapper',
-    '/* WB_LOGDUMP end */\n',
-    '/* WB_LOGDUMP end */\n\n'
-    '/* WB_FB_DIAG: fastboot 卡死时把当前 LK 日志固化到 apanic 新槽 */\n'
-    'void wb_fb_dump_logs(void)\n'
-    '{\n'
-    '\twb_logdump_flush();\n'
-    '}\n')]
-patch(AB, ab_transforms, 'P-fb-diag-aboot')
+patch(FB, fb_transforms, 'P-fb-diag-v3')
 
 if fails:
     for f in fails:
