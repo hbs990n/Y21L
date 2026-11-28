@@ -55,11 +55,18 @@ HELPERS = r'''
 /* ---- WB32 DDR black-box helpers (injected by wb32_diag_patch.py) ---- */
 #include <linux/export.h>
 #include <asm/io.h>
+#include <asm/cacheflush.h>
 static int wb32_ddr_ready;
 
+/* __va(0x9f000xxx) is CACHED on ARM32: a plain store lands in dcache and is
+ * LOST across a warm reset unless explicitly flushed.  Without this flush
+ * the black-box slots show random bit-flips / holes -- exactly what we saw.
+ */
 static inline void wb32_ddr_write(unsigned long phys, unsigned int val)
 {
 	*(volatile unsigned int *)__va(phys) = val;
+	dsb(sy);
+	flush_cache_all();
 }
 
 /* non-__init variant so runtime code (cpuidle) can call it too */
@@ -180,11 +187,51 @@ def patch_cpuidle(s):
     return '\n'.join(lines), True
 
 
+
+# ---- part 3: fine-grained trace inside do_basic_setup().  The black-box
+#             stopped at stage 8 (do_basic_setup entry) and never reached
+#             stage 9 (do_initcalls entry), so we mark each call in between. ----
+BASIC_SLOTS = [0x9f000190, 0x9f000194, 0x9f000198, 0x9f00019c,
+               0x9f0001a0, 0x9f0001a4, 0x9f0001a8, 0x9f0001ac]
+
+
+def patch_basic_setup(s):
+    if 'WB32_DIAG: basic_step1' in s:
+        return s, False
+    m = re.search(r'(static void __init do_basic_setup\(void\)\s*\n\{)(.*?)(\n\})', s, re.S)
+    if not m:
+        return s, False
+    body = m.group(2)
+    lines = body.split('\n')
+    out = []
+    n = 0
+    for ln in lines:
+        # mark before each simple statement call: "\tfoo();"
+        mm = re.match(r'^(\t+)([A-Za-z_][A-Za-z0-9_]*)\(\);\s*$', ln)
+        if mm and n < len(BASIC_SLOTS):
+            ind = mm.group(1)
+            name = mm.group(2)
+            slot = BASIC_SLOTS[n]
+            out.append(ind + 'wb32_mark(0x%08xUL, 0xb100000%dU, "basic_step%d:%s");'
+                       % (slot, n + 1, n + 1, name))
+            n += 1
+        out.append(ln)
+    # final slot: reached end of do_basic_setup body (just before do_initcalls)
+    if 0x9f0001b0 not in BASIC_SLOTS and n < len(BASIC_SLOTS):
+        slot = BASIC_SLOTS[n]
+        out.append('\twb32_mark(0x%08xUL, 0xb9000000U, "basic_body_done");' % slot)
+    new = m.group(1) + '\n'.join(out) + m.group(3)
+    return s[:m.start()] + new + s[m.end():], True
+
+
 def main():
     s = open(MAIN).read()
     s = patch_main(s)
+    s, did_basic = patch_basic_setup(s)
     open(MAIN, 'w').write(s)
     print('[wb32_diag] init/main.c: DDR blackbox + per-initcall tracing injected')
+    if did_basic:
+        print('[wb32_diag] do_basic_setup fine-grained steps injected')
 
     if os.path.exists(CPUIDLE):
         c = open(CPUIDLE).read()
@@ -211,6 +258,11 @@ def main():
         (0x9f000170, 'idle enter (0xE10000cpu)'),
         (0x9f000174, 'cpuidle_enter_state marker'),
         (0x9f000180, 'klog seq'),
+        (0x9f000190, 'do_basic_setup step1'),
+        (0x9f000194, 'do_basic_setup step2'),
+        (0x9f000198, 'do_basic_setup step3'),
+        (0x9f00019c, 'do_basic_setup step4'),
+        (0x9f0001a0, 'do_basic_setup step5'),
     ]:
         print('  0x%08x  %s' % (a, name))
 
