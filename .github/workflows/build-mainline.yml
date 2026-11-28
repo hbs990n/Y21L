@@ -148,7 +148,7 @@ jobs:
           set -e
           cp mlinux/arch/arm64/boot/Image.gz ./Image.gz
           cp mlinux/arch/arm64/boot/dts/qcom/msm8916-vivo-y21l.dtb ./vivo-y21l.dtb
-          CM="console=tty0 loglevel=8 ignore_loglevel keep_bootcon fbcon=map:0 initcall_debug panic=5 panic_print=0xff lk2nd.pass-simplefb=relocate,autorefresh,xrgb8888"
+          CM="console=tty0 loglevel=8 ignore_loglevel keep_bootcon fbcon=map:0 initcall_debug panic=5 panic_print=0xff lk2nd.pass-simplefb=relocate,autorefresh,xrgb8888 lk2nd.pass-ramoops"
           RM=""
           python3 .github/mkmainlineboot.py --kernel Image.gz --ramdisk initramfs-crash.cpio.gz \
             --dtb vivo-y21l.dtb --append-dtb --cmdline "$CM $RM" --out boot-ml-crash.img
