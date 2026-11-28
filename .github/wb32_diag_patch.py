@@ -42,6 +42,7 @@ import sys
 ROOT = sys.argv[1] if len(sys.argv) > 1 else 'mlinux32'
 MAIN = os.path.join(ROOT, 'init', 'main.c')
 CPUIDLE = os.path.join(ROOT, 'drivers', 'cpuidle', 'cpuidle.c')
+GENETLINK = os.path.join(ROOT, 'net', 'netlink', 'genetlink.c')
 MARK = 'WB32_DIAG: blackbox probes active'
 
 
@@ -205,7 +206,7 @@ def patch_basic_setup(s):
         return s, False
     body = m.group(2)
     lines = body.split('\n')
-    out = []
+    out = ['\twb32_mark(0x9f0000f0UL, 0xb2b20001U, "wb32_resv_v2");']
     n = 0
     for ln in lines:
         # mark before each simple statement call: "\tfoo();"
@@ -226,14 +227,133 @@ def patch_basic_setup(s):
     return s[:m.start()] + new + s[m.end():], True
 
 
+def _ins_after(s, needle, line, occurrence=1):
+    out = []
+    seen = 0
+    hit = False
+    for l in s.split('\n'):
+        out.append(l)
+        if needle in l:
+            seen += 1
+            if seen == occurrence:
+                out.append(line)
+                hit = True
+    if not hit:
+        fail('anchor not found: %r (occurrence %d)' % (needle, occurrence))
+    return '\n'.join(out)
+
+
+# ---- part 4: bracket the few instructions between do_initcalls() entry and
+#             the first per-initcall probe (kzalloc/strcpy). ----
+def patch_initcalls_steps(s):
+    if 'wb32_mark(0x9f0001b0UL' in s:
+        return s, False
+    did = False
+    a = '\tcommand_line = kzalloc(len, GFP_KERNEL);'
+    if a in s:
+        s = s.replace(a, a +
+                      '\n\twb32_mark(0x9f0001b0UL, 0xb2000011U, "initcalls_kzalloc_done");',
+                      1)
+        did = True
+    b = '\t\tstrcpy(command_line, saved_command_line);'
+    if b in s:
+        s = s.replace(b, b +
+                      '\n\t\twb32_mark(0x9f0001b4UL, 0xb2000012U, "initcalls_strcpy_done");',
+                      1)
+        did = True
+    return s, did
+
+
+# ---- part 5: step through genl_init()/genl_register_family()/genl_pernet_init()
+#             so a hang there is pinpointed. ----
+GENL_MARKS = [
+    ('0x9f0001c0UL', '0xc1c10001U'),  # genl_init entry
+    ('0x9f0001c4UL', '0xc1c10002U'),  # after genl_register_family
+    ('0x9f0001c8UL', '0xc1c10003U'),  # after register_pernet_subsys
+    ('0x9f0001ccUL', '0xc1c10010U'),  # genl_register_family entry
+    ('0x9f0001d0UL', '0xc1c10011U'),  # after genl_validate_ops
+    ('0x9f0001d4UL', '0xc1c10012U'),  # after genl_lock_all
+    ('0x9f0001d8UL', '0xc1c10013U'),  # after genl_family_find_byname
+    ('0x9f0001dcUL', '0xc1c10014U'),  # after genl_sk_privs_alloc
+    ('0x9f0001e0UL', '0xc1c10015U'),  # after idr_alloc_cyclic
+    ('0x9f0001e4UL', '0xc1c10016U'),  # after genl_validate_assign_mc_groups
+    ('0x9f0001e8UL', '0xc1c10017U'),  # after genl_unlock_all
+    ('0x9f0001ecUL', '0xc1c10018U'),  # after genl_ctrl_event(NEWFAMILY)
+    ('0x9f0001f0UL', '0xc1c10020U'),  # after netlink_kernel_create (pernet)
+]
+
+
+def _genl_mark(i):
+    off, val = GENL_MARKS[i]
+    return '\twb32_genl_mark(%s, %s);' % (off, val)
+
+
+def patch_genetlink(s):
+    marker = 'WB32 genl probes (injected)'
+    if marker in s:
+        return s, False
+    decl = ('/* ' + marker + ' */\n'
+            'extern void wb32_diag_writel(unsigned long phys, unsigned int val);\n'
+            'static inline void wb32_genl_mark(unsigned long off, unsigned int val)\n'
+            '{\n\twb32_diag_writel(off, val);\n}\n')
+    idx = s.find('#include')
+    if idx < 0:
+        fail('genetlink.c: no #include anchor')
+    s = s[:idx] + decl + '\n' + s[idx:]
+
+    import re
+    m = re.search(r'(static int __init genl_init\(void\)\s*\n\{\n)', s)
+    if not m:
+        fail('genetlink.c: genl_init anchor not found')
+    s = s[:m.end()] + _genl_mark(0) + '\n' + s[m.end():]
+
+    m = re.search(r'(int genl_register_family\(struct genl_family \*family\)\s*\n\{\n)', s)
+    if not m:
+        fail('genetlink.c: genl_register_family anchor not found')
+    s = s[:m.end()] + _genl_mark(3) + '\n' + s[m.end():]
+
+    s = _ins_after(s, 'err = genl_register_family(&genl_ctrl);', _genl_mark(1))
+    s = _ins_after(s, 'err = register_pernet_subsys(&genl_pernet_ops);',
+                   _genl_mark(2))
+    s = _ins_after(s, 'err = genl_validate_ops(family);', _genl_mark(4))
+    s = _ins_after(s, 'genl_lock_all();', _genl_mark(5), occurrence=1)
+    s = _ins_after(s, 'if (genl_family_find_byname(family->name)) {',
+                   _genl_mark(6))
+    s = _ins_after(s, 'err = genl_sk_privs_alloc(family);', _genl_mark(7))
+    s = _ins_after(s, 'start, end + 1, GFP_KERNEL);', _genl_mark(8))
+    s = _ins_after(s, 'err = genl_validate_assign_mc_groups(family);',
+                   _genl_mark(9))
+    s = _ins_after(s, 'genl_unlock_all();', _genl_mark(10), occurrence=1)
+    s = _ins_after(s, 'genl_ctrl_event(CTRL_CMD_NEWFAMILY, family, NULL, 0);',
+                   _genl_mark(11))
+    s = _ins_after(s,
+                   'net->genl_sock = netlink_kernel_create(net, NETLINK_GENERIC, &cfg);',
+                   _genl_mark(12))
+    return s, True
+
+
 def main():
     s = open(MAIN).read()
     s = patch_main(s)
     s, did_basic = patch_basic_setup(s)
+    s, did_ic = patch_initcalls_steps(s)
     open(MAIN, 'w').write(s)
     print('[wb32_diag] init/main.c: DDR blackbox + per-initcall tracing injected')
     if did_basic:
         print('[wb32_diag] do_basic_setup fine-grained steps injected')
+    if did_ic:
+        print('[wb32_diag] do_initcalls kzalloc/strcpy steps injected')
+
+    if os.path.exists(GENETLINK):
+        g = open(GENETLINK).read()
+        g2, did = patch_genetlink(g)
+        if did:
+            open(GENETLINK, 'w').write(g2)
+            print('[wb32_diag] genetlink.c: genl init probes injected')
+        else:
+            print('[wb32_diag] genetlink.c: already present, skipped')
+    else:
+        print('[wb32_diag] genetlink.c not found, skipped')
 
     if os.path.exists(CPUIDLE):
         c = open(CPUIDLE).read()
