@@ -93,9 +93,11 @@ static void wb_logdump_flush(void)
 		return;
 	}
 
-	/* 读索引槽：seq = 已写入次数 */
+	/* 读索引槽：seq = 已写入次数
+	 * 注意 mmc_read 强制 data_len 必须是 block_size(512) 的整数倍，
+	 * 用 CACHE_LINE(64) 会直接返回错误导致整个固化流程静默失败。 */
 	memset(buf, 0, WB_LOG_SLOT_SZ);
-	if (mmc_read(ptn, (void *)buf, CACHE_LINE)) {
+	if (mmc_read(ptn, (void *)buf, 512)) {
 		dprintf(CRITICAL, "WB_LOGDUMP: read index failed\n");
 		free(buf);
 		return;
