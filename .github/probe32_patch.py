@@ -74,18 +74,22 @@ static void __init wb32_mark(unsigned long phys, unsigned int magic, const char 
 
 
 def inject_helper(s):
-    """Insert helper before start_kernel's attribute block, never splitting it."""
-    if 'wb32_mark' in s and 'static void __init wb32_mark' in s:
+    """Insert helper before the EARLIEST probe target (rest_init is at ~line 716,
+    well before start_kernel at ~1008). Placing it before start_kernel would
+    leave rest_init's wb32_mark() call as an implicit declaration -> build fail.
+    """
+    if 'static void __init wb32_mark' in s:
         return s, False
     lines = s.split('\n')
+    # rest_init is the earliest function we instrument; anchor on its definition
+    # and walk up over its attribute line (__ref __noreturn etc.).
     idx = None
     for i, l in enumerate(lines):
-        if 'void start_kernel(void)' in l and ';' not in l:
+        if 'rest_init(void)' in l and '(' in l and ';' not in l:
             idx = i
             break
     if idx is None:
-        fail('start_kernel(void) definition not found')
-    # walk up over attribute lines (asmlinkage / __visible / __init / __noreturn etc.)
+        fail('rest_init(void) definition not found')
     j = idx
     while j > 0:
         prev = lines[j - 1].strip()
@@ -193,7 +197,8 @@ def main():
     s = s.replace(old_call, lvl_call, 1)
     # add the wb32_level() function next to the helper
     lvl_fn = (
-        '\nvoid __init wb32_level(int level)\n'
+        '\nvoid __init wb32_level(int level);\n'
+        'void __init wb32_level(int level)\n'
         '{\n'
         '\tvolatile unsigned int *p =\n'
         '\t\t(volatile unsigned int *)__va(0x9f000160UL);\n'
