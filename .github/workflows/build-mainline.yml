@@ -14,7 +14,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bc bison flex libssl-dev libelf-dev libncurses-dev \
-            gcc-aarch64-linux-gnu cpio device-tree-compiler busybox-static xz-utils git
+            gcc-aarch64-linux-gnu cpio device-tree-compiler busybox-static xz-utils git ccache
+
+      - name: 恢复 ccache 缓存（增量编译）
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-mainline-${{ github.run_id }}
+          restore-keys: |
+            ccache-mainline-
 
       - name: 拉取 msm8916-mainline 内核（wip/msm8916/7.0）
         run: |
@@ -65,7 +73,10 @@ jobs:
         run: |
           cd mlinux
           export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
-          make -j$(nproc) Image.gz dtbs > build.log 2>&1 || true
+          export CCACHE_DIR=$HOME/.ccache CCACHE_MAXSIZE=2G
+          ccache -z || true
+          make -j$(nproc) CC="ccache aarch64-linux-gnu-gcc" Image.gz dtbs > build.log 2>&1 || true
+          ccache -s || true
           grep -nE "error:|Error [0-9]|fatal error|No rule to make" build.log > errors.txt || true
           if [ -s errors.txt ]; then
             echo "===== 错误汇总（$(wc -l < errors.txt) 行）====="
