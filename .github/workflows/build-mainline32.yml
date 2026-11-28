@@ -47,6 +47,12 @@ jobs:
           echo "===== defconfig tail ====="
           tail -8 mlinux32/arch/arm/configs/msm8916_defconfig
 
+      - name: 注入 WB32 DDR 黑匣子诊断探针（initcall 级精确定位，热复位可读）
+        run: |
+          python3 .github/wb32_diag_patch.py mlinux32
+          grep -n 'wb32_ddr_write\|wb32_ic_enter\|WB32_DIAG' mlinux32/init/main.c | head -30
+          grep -n 'WB32_DIAG: cpuidle' mlinux32/drivers/cpuidle/cpuidle.c | head -5
+
       - name: 注入 WB32 kernel-log-to-eMMC 探针（定时写 reserved 分区，断电不丢）
         run: |
           python3 .github/wb32_klog_patch.py mlinux32
