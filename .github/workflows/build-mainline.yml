@@ -69,13 +69,18 @@ jobs:
           echo "===== simplefb 依赖链 ====="
           grep -E "^(CONFIG_DRM|CONFIG_DRM_SIMPLEDRM|CONFIG_FB|CONFIG_FB_SIMPLE|CONFIG_FB_CFB_FILLRECT|CONFIG_FB_CFB_COPYAREA|CONFIG_FB_CFB_IMAGEBLIT)=" .config || true
 
+      - name: 注入早期探针（涂屏 + 内存标记）
+        run: |
+          python3 .github/earlyprobe.py mlinux
+          grep -n "et_probe" mlinux/init/main.c | head -5
+
       - name: 编译内核与设备树
         run: |
           cd mlinux
           export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
           export CCACHE_DIR=$HOME/.ccache CCACHE_MAXSIZE=2G
           ccache -z || true
-          make -j$(nproc) CC="ccache aarch64-linux-gnu-gcc" Image.gz dtbs > build.log 2>&1 || true
+          make -j$(nproc) CC="ccache aarch64-linux-gnu-gcc" Image Image.gz dtbs > build.log 2>&1 || true
           ccache -s || true
           grep -nE "error:|Error [0-9]|fatal error|No rule to make" build.log > errors.txt || true
           if [ -s errors.txt ]; then
@@ -85,7 +90,7 @@ jobs:
             echo "===== 无 error ====="
           fi
           tail -8 build.log
-          ls -l arch/arm64/boot/Image.gz arch/arm64/boot/dts/qcom/msm8916-vivo-y21l.dtb
+          ls -l arch/arm64/boot/Image arch/arm64/boot/Image.gz arch/arm64/boot/dts/qcom/msm8916-vivo-y21l.dtb
 
       - name: 制作两个 initramfs（crash 探针 / pstore dump）
         run: |
@@ -154,17 +159,21 @@ jobs:
           (cd irdump && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -9) > initramfs-dump.cpio.gz
           ls -l initramfs-crash.cpio.gz initramfs-dump.cpio.gz
 
-      - name: 打包 boot.img（crash + dump 两套，均追加 DTB）
+      - name: 打包 boot.img（未压缩 Image 优先 + gz 备份）
         run: |
           set -e
           cp mlinux/arch/arm64/boot/Image.gz ./Image.gz
+          cp mlinux/arch/arm64/boot/Image ./Image
           cp mlinux/arch/arm64/boot/dts/qcom/msm8916-vivo-y21l.dtb ./vivo-y21l.dtb
-          CM="console=tty0 loglevel=8 ignore_loglevel keep_bootcon fbcon=map:0 initcall_debug panic=5 panic_print=0xff lk2nd.pass-simplefb=relocate,autorefresh,xrgb8888 lk2nd.pass-ramoops"
-          RM=""
+          ls -l Image Image.gz
+          CM="console=tty0 loglevel=8 ignore_loglevel keep_bootcon fbcon=map:0 panic=5 panic_print=0xff lk2nd.pass-simplefb=autorefresh,xrgb8888 lk2nd.pass-ramoops"
+          # 未压缩 Image：绕开 gz 解压 stub，探针/加载地址问题可直接排除
+          python3 .github/mkmainlineboot.py --kernel Image --ramdisk initramfs-crash.cpio.gz \
+            --dtb vivo-y21l.dtb --append-dtb --cmdline "$CM" --out boot-ml-raw.img
           python3 .github/mkmainlineboot.py --kernel Image.gz --ramdisk initramfs-crash.cpio.gz \
-            --dtb vivo-y21l.dtb --append-dtb --cmdline "$CM $RM" --out boot-ml-crash.img
+            --dtb vivo-y21l.dtb --append-dtb --cmdline "$CM" --out boot-ml-crash.img
           python3 .github/mkmainlineboot.py --kernel Image.gz --ramdisk initramfs-dump.cpio.gz \
-            --dtb vivo-y21l.dtb --append-dtb --cmdline "$CM $RM" --out boot-ml-dump.img
+            --dtb vivo-y21l.dtb --append-dtb --cmdline "$CM" --out boot-ml-dump.img
           md5sum *.img
 
       - name: 上传产物
@@ -173,10 +182,12 @@ jobs:
         with:
           name: mainline-build
           path: |
+            Image
             Image.gz
             vivo-y21l.dtb
             initramfs-crash.cpio.gz
             initramfs-dump.cpio.gz
+            boot-ml-raw.img
             boot-ml-crash.img
             boot-ml-dump.img
             mlinux/build.log
