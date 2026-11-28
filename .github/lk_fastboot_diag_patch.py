@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """给 lk2nd/lk1st 的 fastboot 大包收发路径加诊断日志 + 超时自动固化日志。
 
-只做诊断，不改变正常流程：
-  - hsusb_usb_read/write 每次 URB 都打 WB_FB 日志（长度/状态/计数）。
-  - event_wait 改成 event_wait_timeout(3s)，卡住时不再无限等。
-  - 失败/超时时调用 wb_fb_dump_logs() 把当前 LK 日志环写进 apanic 新槽，
-    这样即使 fastboot 通道彻底卡死，重新进 LK 后仍能 read_apanic.py 读出来。
-  - cmd_download / fastboot_ack / req_complete 也加日志。
+v2（安全版）相对 v1 的修复：
+  - **删除 req_complete() 里的 dprintf**：USB 完成回调上下文打日志会死锁，
+    txn_done 永远不 signal，导致连 getvar 都超时（v1 实测回归）。
+  - chunk 日志降频：每 64KB 一条，避免 7.7MB 镜像产生 15000 行日志把 UART 拖垮。
+  - 保留 event_wait_timeout(3s) + 失败时 wb_fb_dump_logs()：
+    大包卡死时单线程挂起，oem log 读不到，只能靠超时把日志固化到 apanic。
+
+其余只在线程上下文打日志：cmd_download / fastboot_ack / 命令循环 /
+hsusb_usb_read/write 的 ENTER 与错误分支。
 
 用法: python3 lk_fastboot_diag_patch.py <lk2nd源码根目录>
 """
@@ -50,14 +53,7 @@ fb_transforms.append(('extern',
     '/* WB_FB_DIAG */\n'
     'extern void wb_fb_dump_logs(void);\n'))
 
-fb_transforms.append(('req_complete',
-    'static void req_complete(struct udc_request *req, unsigned actual, int status)\n'
-    '{\n'
-    '\ttxn_status = status;\n',
-    'static void req_complete(struct udc_request *req, unsigned actual, int status)\n'
-    '{\n'
-    '\ttxn_status = status;\n'
-    '\tdprintf(ALWAYS, "WB_FB: complete actual=%u status=%d\\n", actual, status);\n'))
+# 注意：故意不打 req_complete()。回调上下文 dprintf 会死锁（v1 已证实）。
 
 fb_transforms.append(('read_enter',
     'static int hsusb_usb_read(void *_buf, unsigned len)\n'
@@ -82,14 +78,11 @@ fb_transforms.append(('read_loop',
     '\t\t\tdprintf(INFO, "usb_read() transaction failed\\n");\n'
     '\t\t\tgoto oops;\n'
     '\t\t}\n',
-    '\t\tdprintf(ALWAYS, "WB_FB: read QUEUE done=%u left=%u xfer=%u\\n",\n'
-    '\t\t\twb_done, len, xfer);\n'
     '\t\tr = udc_request_queue(out, req);\n'
     '\t\tif (r < 0) {\n'
     '\t\t\tdprintf(CRITICAL, "WB_FB: read queue FAIL r=%d done=%u\\n", r, wb_done);\n'
     '\t\t\tgoto oops;\n'
     '\t\t}\n'
-    '\t\tdprintf(ALWAYS, "WB_FB: read WAIT done=%u\\n", wb_done);\n'
     '\t\tif (event_wait_timeout(&txn_done, 3000) != 0) {\n'
     '\t\t\tdprintf(CRITICAL, "WB_FB: read TIMEOUT done=%u xfer=%u left=%u\\n",\n'
     '\t\t\t\twb_done, xfer, len);\n'
@@ -97,8 +90,6 @@ fb_transforms.append(('read_loop',
     '\t\t\twb_fb_dump_logs();\n'
     '\t\t\treturn -1;\n'
     '\t\t}\n'
-    '\t\tdprintf(ALWAYS, "WB_FB: read WAIT OK done=%u actual=%u status=%d\\n",\n'
-    '\t\t\twb_done, req->length, txn_status);\n'
     '\t\tif (txn_status < 0) {\n'
     '\t\t\tdprintf(CRITICAL, "WB_FB: read txn FAIL status=%d done=%u\\n",\n'
     '\t\t\t\ttxn_status, wb_done);\n'
@@ -116,7 +107,8 @@ fb_transforms.append(('read_count',
     '\t\tbuf += req->length;\n'
     '\t\tlen -= req->length;\n'
     '\t\twb_done = count;\n'
-    '\t\tdprintf(ALWAYS, "WB_FB: read CHUNK done=%u left=%u\\n", count, len);\n'
+    '\t\tif ((wb_done & 0xffff) == 0)\n'
+    '\t\t\tdprintf(ALWAYS, "WB_FB: read CHUNK done=%u left=%u\\n", count, len);\n'
     '\n'
     '\t\t/* short transfer? */\n'
     '\t\tif (req->length != xfer) break;\n'))
@@ -160,14 +152,11 @@ fb_transforms.append(('write_loop',
     '\t\t\tdprintf(INFO, "usb_write() transaction failed\\n");\n'
     '\t\t\tgoto oops;\n'
     '\t\t}\n',
-    '\t\tdprintf(ALWAYS, "WB_FB: write QUEUE done=%u left=%u xfer=%u\\n",\n'
-    '\t\t\twb_done, len, xfer);\n'
     '\t\tr = udc_request_queue(in, req);\n'
     '\t\tif (r < 0) {\n'
     '\t\t\tdprintf(CRITICAL, "WB_FB: write queue FAIL r=%d done=%u\\n", r, wb_done);\n'
     '\t\t\tgoto oops;\n'
     '\t\t}\n'
-    '\t\tdprintf(ALWAYS, "WB_FB: write WAIT done=%u\\n", wb_done);\n'
     '\t\tif (event_wait_timeout(&txn_done, 3000) != 0) {\n'
     '\t\t\tdprintf(CRITICAL, "WB_FB: write TIMEOUT done=%u xfer=%u left=%u\\n",\n'
     '\t\t\t\twb_done, xfer, len);\n'
@@ -175,8 +164,6 @@ fb_transforms.append(('write_loop',
     '\t\t\twb_fb_dump_logs();\n'
     '\t\t\treturn -1;\n'
     '\t\t}\n'
-    '\t\tdprintf(ALWAYS, "WB_FB: write WAIT OK done=%u actual=%u status=%d\\n",\n'
-    '\t\t\twb_done, req->length, txn_status);\n'
     '\t\tif (txn_status < 0) {\n'
     '\t\t\tdprintf(CRITICAL, "WB_FB: write txn FAIL status=%d done=%u\\n",\n'
     '\t\t\t\ttxn_status, wb_done);\n'
@@ -194,7 +181,8 @@ fb_transforms.append(('write_count',
     '\t\t_buf += req->length;\n'
     '\t\tlen -= req->length;\n'
     '\t\twb_done = count;\n'
-    '\t\tdprintf(ALWAYS, "WB_FB: write CHUNK done=%u left=%u\\n", count, len);\n'
+    '\t\tif ((wb_done & 0xffff) == 0)\n'
+    '\t\t\tdprintf(ALWAYS, "WB_FB: write CHUNK done=%u left=%u\\n", count, len);\n'
     '\n'
     '\t\t/* short transfer? */\n'
     '\t\tif (req->length != xfer) break;\n'))
