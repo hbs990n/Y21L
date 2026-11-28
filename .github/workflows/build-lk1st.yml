@@ -59,6 +59,12 @@ jobs:
           python3 .github/lk2nd_patch.py lk2nd
           grep -n "LK_LOG_BUF_SIZE" lk2nd/platform/msm_shared/debug.c | head -5
 
+      - name: 打补丁（日志固化到 apanic，跳转内核前 append-only）
+        run: |
+          python3 .github/lk_logdump_patch.py lk2nd
+          grep -n "WB_LOGDUMP" lk2nd/app/aboot/aboot.c | head -5
+          grep -n -B2 -A1 "wb_logdump_flush();" lk2nd/app/aboot/aboot.c | head -8
+
       - name: 编译 lk1st（vivo,pd1419）
         run: |
           set -o pipefail
