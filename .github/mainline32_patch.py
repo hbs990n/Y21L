@@ -40,16 +40,21 @@ def patch(root):
             '#include "arm64/qcom/msm8916-vivo-y21l.dts"\n'
             '#include "qcom-msm8916-smp.dtsi"\n'
             "\n"
-            "/* Reserve a tiny DDR window for the WB32 black-box probes.\n"
-            " * 0x9f000000 is normally usable RAM, so without this the kernel\n"
-            " * allocates/reuses the page and corrupts (or is corrupted by)\n"
-            " * the probe words.  Keep the linear map (no no-map) so the\n"
-            " * kernel-side __va() writes still work.\n"
+            "/* Reserve the DDR window the bootloader uses as its display\n"
+            " * framebuffer.  Stock LK draws the boot logo into 0x83200000\n"
+            " * (480x854 RGB888) and leaves the MDP pipeline running; keeping\n"
+            " * the window out of the page allocator lets msm8916_splashfb\n"
+            " * map it and redraw it, and stops the kernel from handing those\n"
+            " * pages to somebody else.\n"
             " */\n"
             "/ {\n"
             "\treserved-memory {\n"
             "\t\twb32_diag: wb32-diag@9f000000 {\n"
             "\t\t\treg = <0x0 0x9f000000 0x0 0x40000>;\n"
+            "\t\t};\n"
+            "\t\tsplash_fb: splash-fb@83200000 {\n"
+            "\t\t\treg = <0x0 0x83200000 0x0 0x400000>;\n"
+            "\t\t\tno-map;\n"
             "\t\t};\n"
             "\t};\n"
             "};\n")
@@ -171,9 +176,51 @@ def keep_mdss_power(root):
     print("[patch32] gcc-msm8916.c: mdss_gdsc marked ALWAYS_ON")
 
 
+def add_splashfb(root):
+    """Install the bootloader-framebuffer takeover driver.
+
+    Mainline has no driver for the Y21L panel, so the kernel never touches
+    the display: the bootloader programmes MDP/DSI, draws a splash and the
+    panel then shows that frame forever.  msm8916_splashfb inherits the
+    still-running pipeline, exposes it as /dev/fb0 and re-arms CTL_START
+    periodically so that anything written into the buffer reaches the panel.
+
+    The driver is compiled in unconditionally when CONFIG_FB is enabled; no
+    Kconfig symbol is added on purpose so the patch stays a small,
+    self-contained file copy plus one Makefile line.
+    """
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                       "msm8916_splashfb.c")
+    if not os.path.exists(src):
+        fail("missing " + src)
+    fbdir = os.path.join(root, "drivers/video/fbdev")
+    if not os.path.isdir(fbdir):
+        fail("missing " + fbdir)
+    dst = os.path.join(fbdir, "msm8916-splashfb.c")
+    with open(src, "rb") as f:
+        body = f.read()
+    with open(dst, "wb") as f:
+        f.write(body)
+    print("[patch32] installed %s (%d bytes)" % (dst, len(body)))
+
+    mk = os.path.join(fbdir, "Makefile")
+    s = open(mk).read()
+    entry = "obj-$(CONFIG_FB) += msm8916-splashfb.o"
+    if entry in s:
+        print("[patch32] splashfb Makefile entry already present")
+        return
+    if not s.endswith("\n"):
+        s += "\n"
+    s += "\n# WB32 debug: reuse the bootloader display pipeline\n" + entry + "\n"
+    with open(mk, "w") as f:
+        f.write(s)
+    print("[patch32] fbdev/Makefile updated")
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         fail("usage: mainline32_patch.py <linux-tree>")
     patch(sys.argv[1])
     fix_initmem_and_tsens(sys.argv[1])
     keep_mdss_power(sys.argv[1])
+    add_splashfb(sys.argv[1])
