@@ -148,14 +148,28 @@ jobs:
           ls -l arch/arm/boot/zImage arch/arm/boot/dts/qcom/qcom-msm8916-vivo-y21l.dtb
           file arch/arm/boot/zImage
 
-      - name: 制作 crash initramfs（arm32 静态 C init，不依赖 busybox）
+      - name: 制作 crash initramfs（仓库内预编译 arm32 init，不依赖 runner 交叉工具链）
         run: |
           set -e
-          rm -rf irdir && mkdir -p irdir/dev irdir/proc irdir/sys irdir/tmp
-          arm-linux-gnueabihf-gcc -static -O2 -march=armv7-a -mfloat-abi=hard \
-            -o irdir/init .github/wb32_init.c
-          file irdir/init
-          arm-linux-gnueabihf-readelf -h irdir/init | grep -E 'Class|Machine' || true
+          rm -rf irdir && mkdir -p irdir/dev irdir/proc irdir/sys irdir/tmp irdir/bin irdir/sbin
+          # init 由本地 NDK 编译好提交在仓库里（runner 没有 arm 交叉 gcc，也不该依赖它）
+          cp .github/init_arm32 irdir/init
+          chmod 755 irdir/init
+          # 原厂 recovery 里提取的 busybox（ARM32 静态），仅作 applet 备用
+          cp .github/busybox_arm32 irdir/bin/busybox
+          chmod 755 irdir/bin/busybox
+          for a in sh ls cat mount umount dmesg dd devmem ln ps sleep; do
+            ln -sf busybox irdir/bin/$a
+          done
+          # 双重保险：架构不对直接失败，不要产出坏包
+          python3 - <<'PY'
+          import sys
+          d = open('irdir/init','rb').read(20)
+          if d[:4] != b'\x7fELF' or d[4] != 1 or d[18:20] != b'\x28\x00':
+              sys.exit('FATAL: irdir/init 不是 ARM32 ELF: %r' % d)
+          print('init arch check OK: ARM32 EABI')
+          PY
+          file irdir/init irdir/bin/busybox
           (cd irdir && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -9) > initramfs-crash.cpio.gz
           ls -l initramfs-crash.cpio.gz
 
