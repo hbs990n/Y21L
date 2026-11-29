@@ -126,6 +126,46 @@ static void wb32_scan_userspace(unsigned int round)
 	}
 }
 
+
+/* ---- WB32: /probe.log -> DDR (无块设备、无 devmem、无 pstore 的可靠通道) ----
+ * 用户态 init 把探针结果写成纯文本 /probe.log（ramfs 里），内核线程每轮读出来
+ * 打包进 DDR 空槽，fastboot 直接 readl 就能拿到，完全绕开：
+ *   - /dev/mem（CONFIG_STRICT_DEVMEM 可能禁掉）
+ *   - /dev/mmcblk0pXX（现在 eMMC probe -517，压根没有块设备）
+ *   - ramoops（位翻转严重，实测不可信）
+ * 编码：每个 word 只放 2 个 ASCII 字符到低 16 位（高 16 位不可靠，会被翻转）。
+ *   0x9f0003f8 = 0xa5xxxxxx | 长度（低 16 位），0xa5ff00ee = /probe.log 不存在
+ *   0x9f000400..0x9f000ffc = 载荷，共 0x300 words = 1536 字节
+ */
+#define WB32_LOG_MARK   0x9f0003f8UL
+#define WB32_LOG_BASE   0x9f000400UL
+#define WB32_LOG_WORDS  0x300
+#define WB32_LOG_MAX    (WB32_LOG_WORDS * 2)
+
+static void wb32_dump_probe_log(void)
+{
+	struct file *f;
+	loff_t pos = 0;
+	int n, i;
+	static char kb[WB32_LOG_MAX];
+
+	f = filp_open("/probe.log", O_RDONLY, 0);
+	if (IS_ERR(f)) {
+		*(volatile u32 *)__va(WB32_LOG_MARK) = 0xa5ff00eeU;
+		return;
+	}
+	n = kernel_read(f, kb, WB32_LOG_MAX, &pos);
+	filp_close(f, NULL);
+	if (n < 0)
+		n = 0;
+	for (i = 0; i < WB32_LOG_WORDS; i++) {
+		unsigned int c0 = (2 * i < n) ? (unsigned char)kb[2 * i] : 0;
+		unsigned int c1 = (2 * i + 1 < n) ? (unsigned char)kb[2 * i + 1] : 0;
+		*(volatile u32 *)__va(WB32_LOG_BASE + 4 * i) = c0 | (c1 << 8);
+	}
+	*(volatile u32 *)__va(WB32_LOG_MARK) = 0xa5000000U | ((unsigned int)n & 0xffff);
+}
+
 struct wb_klog_hdr {
 	u32 magic;
 	u32 seq;
@@ -158,6 +198,8 @@ static int wb32_klog_thread(void *arg)
 	while (!kthread_should_stop()) {
 		/* WB32: scan userspace milestones every round (cheap). */
 		wb32_scan_userspace(seq);
+		/* WB32: 把用户态 /probe.log 转储到 DDR 槽位 */
+		wb32_dump_probe_log();
 
 		/* Snapshot the youngest dmesg records. */
 		kmsg_dump_rewind(&iter);
