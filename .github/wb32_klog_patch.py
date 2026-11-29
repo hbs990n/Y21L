@@ -51,6 +51,9 @@ PROBE_CODE = r'''
 #include <linux/sched.h>         /* WB32: task list walk */
 #include <linux/cred.h>          /* WB32: task->cred */
 #include <linux/rcupdate.h>      /* WB32: rcu_read_lock */
+#include <linux/device.h>        /* WB32: bus_for_each_dev */
+#include <linux/platform_device.h> /* WB32: platform_bus_type */
+#include <linux/pid.h>           /* WB32: pid_task/find_vpid */
 
 #define WB_KLOG_DEV      "/dev/mmcblk0p30"   /* GPT "reserved", 10MB, unused */
 #define WB_KLOG_MAGIC    0x4c4b4257U          /* "WBKL" little-endian */
@@ -183,6 +186,67 @@ static void wb32_dump_probe_log(void)
 	wb32_klog_wr(WB32_LOG_MARK, 0xa5000000U | ((unsigned int)n & 0xffff));
 }
 
+/* ---- WB32: 没有 driver 的 platform device 名单 -> DDR 0x9f000a00.. ----
+ * eMMC 一直 -517 EPROBE_DEFER，需要知道到底哪些 device 还没绑定驱动。
+ * 编码：每个 device 占 4 个 word（16 字节）= 8 个字符，每 word 低 16 位放
+ * 2 个 ASCII 字符（高 16 位不可靠），32 条；0x9f000bf8 = 条数。
+ * PID1 的 comm 前 8 字符写到 0x9f000c00..0x9f000c0c，用来确认 /init 是否真被 exec。
+ */
+#define WB32_UB_BASE   0x9f000a00UL
+#define WB32_UB_MAX    32
+#define WB32_UB_CNT    0x9f000bf8UL
+#define WB32_PID1_BASE 0x9f000c00UL
+
+static void wb32_wr_str8(unsigned long phys, const char *s)
+{
+	int k, n = (int)strlen(s);
+	unsigned int w;
+
+	for (k = 0; k < 4; k++) {
+		unsigned int c0 = (2 * k < n) ? (unsigned char)s[2 * k] : 0;
+		unsigned int c1 = (2 * k + 1 < n) ? (unsigned char)s[2 * k + 1] : 0;
+		w = c0 | (c1 << 8);
+		*(volatile u32 *)__va(phys + 4 * k) = w;
+	}
+}
+
+static int wb32_ub_cb(struct device *dev, void *data)
+{
+	int *pi = data;
+
+	if (!dev->driver) {
+		if (*pi >= WB32_UB_MAX)
+			return 1;
+		wb32_wr_str8(WB32_UB_BASE + 16 * (*pi), dev_name(dev));
+		(*pi)++;
+	}
+	return 0;
+}
+
+static void wb32_dump_unbound(void)
+{
+	struct task_struct *p1;
+	int i, n = 0;
+
+	for (i = 0; i < WB32_UB_MAX; i++) {
+		*(volatile u32 *)__va(WB32_UB_BASE + 16 * i) = 0;
+		*(volatile u32 *)__va(WB32_UB_BASE + 16 * i + 4) = 0;
+		*(volatile u32 *)__va(WB32_UB_BASE + 16 * i + 8) = 0;
+		*(volatile u32 *)__va(WB32_UB_BASE + 16 * i + 12) = 0;
+	}
+	bus_for_each_dev(&platform_bus_type, NULL, &n, wb32_ub_cb);
+
+	rcu_read_lock();
+	p1 = pid_task(find_vpid(1), PIDTYPE_PID);
+	if (p1)
+		wb32_wr_str8(WB32_PID1_BASE, p1->comm);
+	rcu_read_unlock();
+
+	dsb(sy);
+	flush_cache_all();
+	wb32_klog_wr(WB32_UB_CNT, (unsigned int)n);
+}
+
 struct wb_klog_hdr {
 	u32 magic;
 	u32 seq;
@@ -217,6 +281,8 @@ static int wb32_klog_thread(void *arg)
 		wb32_scan_userspace(seq);
 		/* WB32: 把用户态 /probe.log 转储到 DDR 槽位 */
 		wb32_dump_probe_log();
+		/* WB32: 未绑定驱动的 platform 设备 + PID1 comm -> DDR */
+		wb32_dump_unbound();
 
 		/* Snapshot the youngest dmesg records. */
 		kmsg_dump_rewind(&iter);
