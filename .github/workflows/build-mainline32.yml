@@ -175,4 +175,5 @@ jobs:
             boot-ml32-crash.img
             mlinux32/build.log
             mlinux32/errors.txt
+            mlinux32/System.map
           if-no-files-found: warn
