@@ -91,6 +91,11 @@ jobs:
           grep -rn 'WB32_REASON' mlinux32/kernel/reboot.c mlinux32/kernel/panic.c \
             mlinux32/drivers/thermal/thermal_core.c mlinux32/drivers/base/dd.c | head -20
 
+      - name: 注入 WB32 DDR console（printk 直接抄进保留窗口，绕开线程/pstore）
+        run: |
+          python3 .github/wb32_console_patch.py mlinux32
+          grep -n 'wb32_cl_write\|wb32cl' mlinux32/init/main.c | head
+
       - name: 配置（console + framebuffer + pstore + mmc）
         run: |
           cd mlinux32
@@ -118,6 +123,7 @@ jobs:
                          --enable CONFIG_MMC_SDHCI_MSM \
                          --enable CONFIG_MMC_BLOCK \
                          --disable CONFIG_DRM_MSM \
+                         --disable CONFIG_QCOM_TSENS \
                          --set-val CONFIG_LOG_BUF_SHIFT 19
           make olddefconfig
           echo "===== 关键 config 检查 ====="
@@ -125,7 +131,7 @@ jobs:
                    CONFIG_DRM_SIMPLEDRM CONFIG_FB_SIMPLE \
                    CONFIG_FRAMEBUFFER_CONSOLE CONFIG_DUMMY_CONSOLE CONFIG_VT \
                    CONFIG_PSTORE CONFIG_PSTORE_RAM CONFIG_PSTORE_CONSOLE \
-                   CONFIG_MMC_SDHCI_MSM CONFIG_MMC_BLOCK; do
+                   CONFIG_MMC_SDHCI_MSM CONFIG_MMC_BLOCK CONFIG_QCOM_TSENS; do
             grep -E "^$k=" .config || echo "[warn] $k 未生效"
           done
 
