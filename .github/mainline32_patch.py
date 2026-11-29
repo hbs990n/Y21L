@@ -49,7 +49,7 @@ def patch(root):
             "/ {\n"
             "\treserved-memory {\n"
             "\t\twb32_diag: wb32-diag@9f000000 {\n"
-            "\t\t\treg = <0x0 0x9f000000 0x0 0x1000>;\n"
+            "\t\t\treg = <0x0 0x9f000000 0x0 0x40000>;\n"
             "\t\t};\n"
             "\t};\n"
             "};\n")
