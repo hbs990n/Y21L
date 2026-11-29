@@ -158,16 +158,24 @@ jobs:
           #!/bin/busybox sh
           # === WB32 userspace probe: DDR 0x9f000300+, low-16-bit status codes ===
           # magic 0xB3 high byte so it stands out from DDR bit-flip noise
+          # NOTE: must install applet symlinks BEFORE calling /bin/devmem
           DM=/bin/devmem
           P=0x9f000300
-          $DM $P 32 0xb3000001
           /bin/busybox --install -s /bin
-          $DM $P 32 0xb3000002
+          $DM $P 32 0xb3000001
           mount -t proc proc /proc 2>/dev/null
-          $DM $P 32 0xb3000003
+          $DM $P 32 0xb3000002
           mount -t sysfs sysfs /sys 2>/dev/null
-          $DM $P 32 0xb3000004
+          $DM $P 32 0xb3000003
           mount -t devtmpfs devtmpfs /dev 2>/dev/null
+          $DM $P 32 0xb3000004
+          # /dev/mem may be missing under devtmpfs; try to create it (char 1:1)
+          if [ ! -c /dev/mem ]; then
+            mknod /dev/mem c 1 1 2>/dev/null
+            [ -c /dev/mem ] && $DM 0x9f000320 32 0xb3000002 || $DM 0x9f000320 32 0xb3000001
+          else
+            $DM 0x9f000320 32 0xb3000003
+          fi
           $DM $P 32 0xb3000005
           # devmem self-test: write magic, read back, mark slot 0x308
           $DM 0x9f000304 32 0x5a5acafe
@@ -177,15 +185,26 @@ jobs:
           else
             $DM 0x9f000308 32 0xb30000de
           fi
+          $DM $P 32 0xb3000006
           # eMMC: count /dev/mmcblk* nodes (slot 0x30c, low16 = count)
           NN=$(ls /dev/mmcblk* 2>/dev/null | wc -l | tr -d ' ')
           $DM 0x9f00030c 32 $((0xb3000000 | NN))
+          # /dev/mmcblk0 whole disk present (slot 0x324)
+          if [ -b /dev/mmcblk0 ]; then
+            $DM 0x9f000324 32 0xb3000001
+          else
+            $DM 0x9f000324 32 0xb3000000
+          fi
+          # by-name dir entry count (slot 0x328)
+          BN=$(ls /dev/block/by-name 2>/dev/null | wc -l | tr -d ' ')
+          $DM 0x9f000328 32 $((0xb3000000 | BN))
           # system partition p22 presence (slot 0x310)
           if [ -b /dev/mmcblk0p22 ]; then
             $DM 0x9f000310 32 0xb3000001
           else
             $DM 0x9f000310 32 0xb3000000
           fi
+          $DM $P 32 0xb3000007
           # try mount system ro (slot 0x314)
           mkdir -p /system
           if mount -t ext4 -o ro /dev/mmcblk0p22 /system 2>/dev/null; then
@@ -198,9 +217,11 @@ jobs:
           else
             $DM 0x9f000314 32 0xb3000000
           fi
+          $DM $P 32 0xb3000008
           # dmesg error line count (slot 0x31c, low12 = count)
           EC=$(dmesg 2>/dev/null | grep -ci 'error\|fail\|warn' | tr -d ' ')
           $DM 0x9f00031c 32 $((0xb3000000 | (EC & 0xfff)))
+          $DM $P 32 0xb3000009
           # === end userspace probe ===
           echo ""
           echo "### MAINLINE32 ALIVE ###"
@@ -222,7 +243,7 @@ jobs:
           set -e
           cp mlinux32/arch/arm/boot/zImage ./zImage
           cp mlinux32/arch/arm/boot/dts/qcom/qcom-msm8916-vivo-y21l.dtb ./vivo-y21l-32.dtb
-          CM="console=tty0 loglevel=8 ignore_loglevel initcall_debug keep_bootcon fbcon=map:0 panic=5 panic_print=0xff lk2nd.pass-simplefb=autorefresh,xrgb8888 lk2nd.pass-ramoops"
+          CM="console=tty0 loglevel=8 ignore_loglevel keep_bootcon fbcon=map:0 panic=0 panic_print=0xff lk2nd.pass-simplefb=autorefresh,xrgb8888 lk2nd.pass-ramoops"
           python3 .github/mkboot32.py --kernel zImage --ramdisk initramfs-crash.cpio.gz \
             --dtb vivo-y21l-32.dtb --append-dtb --cmdline "$CM" --out boot-ml32-crash.img
           md5sum *.img
