@@ -177,8 +177,11 @@ jobs:
           cp mlinux32/arch/arm/boot/zImage ./zImage
           cp mlinux32/arch/arm/boot/dts/qcom/qcom-msm8916-vivo-y21l.dtb ./vivo-y21l-32.dtb
           # 调试内核不要任何帧缓冲控制台：simplefb 只有 1200KB(480x640x4)，
-          # fbcon 每行重绘要 ~8.7ms，且可能越界写相邻内存。日志只走 pstore/ramoops。
-          CM="loglevel=8 ignore_loglevel panic=0 panic_print=0xff lk2nd.pass-ramoops"
+          # fbcon 每行重绘要 ~8.7ms，且可能越界写相邻内存。
+          # 同时把日志量压到最低（loglevel=3 且不开 ignore_loglevel），
+          # 因为 ramoops console 记录区一旦写满，后面所有 printk 都再也看不到。
+          # 定位完全靠 DDR 槽位 0x160/0x164/0x168 + System.map。
+          CM="loglevel=3 panic=0 panic_print=0xff lk2nd.pass-ramoops"
           python3 .github/mkboot32.py --kernel zImage --ramdisk initramfs-crash.cpio.gz \
             --dtb vivo-y21l-32.dtb --append-dtb --cmdline "$CM" --out boot-ml32-crash.img
           md5sum *.img
