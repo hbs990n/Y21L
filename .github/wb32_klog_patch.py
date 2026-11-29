@@ -304,10 +304,7 @@ static int wb32_klog_thread(void *arg)
 	}
 	hdr = (struct wb_klog_hdr *)buf;
 
-	/* WB32: 尽量早起（复位只有 2~3 秒窗口），首次只等 200ms。 */
-	set_current_state(TASK_INTERRUPTIBLE);
-	schedule_timeout(HZ / 5);
-
+	/* WB32: 复位只留 100~200ms 窗口，第一轮立刻跑，不睡。 */
 	while (!kthread_should_stop()) {
 		/* WB32: 重活（task walk / probe.log / unbound 名单）每 20 轮一次，
 		 * 否则每 200ms 一轮开销太大，也会把 dmesg 自己刷满。 */
