@@ -112,9 +112,14 @@ jobs:
                          --enable CONFIG_DUMMY_CONSOLE \
                          --disable CONFIG_DRM_FBDEV_EMULATION \
                          --disable CONFIG_DRM_SIMPLEDRM \
-                         --disable CONFIG_FB \
+                         --enable CONFIG_FB \
                          --disable CONFIG_FB_SIMPLE \
-                         --disable CONFIG_FRAMEBUFFER_CONSOLE \
+                         --enable CONFIG_FB_SYS_FILLRECT \
+                         --enable CONFIG_FB_SYS_COPYAREA \
+                         --enable CONFIG_FB_SYS_IMAGEBLIT \
+                         --enable CONFIG_FONTS \
+                         --enable CONFIG_FONT_8x16 \
+                         --enable CONFIG_FRAMEBUFFER_CONSOLE \
                          --enable CONFIG_INPUT_EVDEV \
                          --enable CONFIG_PSTORE \
                          --enable CONFIG_PSTORE_RAM \
@@ -136,6 +141,7 @@ jobs:
           echo "===== 关键 config 检查 ====="
           for k in CONFIG_BINFMT_ELF CONFIG_BINFMT_SCRIPT CONFIG_DRM_MSM \
                    CONFIG_DRM_SIMPLEDRM CONFIG_FB_SIMPLE \
+                   CONFIG_FB CONFIG_FB_SYS_IMAGEBLIT CONFIG_FONT_8x16 \
                    CONFIG_FRAMEBUFFER_CONSOLE CONFIG_DUMMY_CONSOLE CONFIG_VT \
                    CONFIG_PSTORE CONFIG_PSTORE_RAM CONFIG_PSTORE_CONSOLE \
                    CONFIG_MMC_SDHCI_MSM CONFIG_MMC_BLOCK CONFIG_QCOM_TSENS \
@@ -166,6 +172,11 @@ jobs:
           if [ ! -s arch/arm/boot/dts/qcom/qcom-msm8916-vivo-y21l.dtb ]; then
             echo "FATAL: vivo DTB 未生成"
             grep -n "vivo" build.log | tail -20
+            exit 1
+          fi
+          if [ ! -s drivers/video/fbdev/msm8916-splashfb.o ]; then
+            echo "FATAL: msm8916-splashfb 驱动未编译"
+            grep -n "splashfb" build.log | tail -20
             exit 1
           fi
           echo "===== 产物 ====="
