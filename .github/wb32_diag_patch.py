@@ -107,8 +107,12 @@ static void wb32_ic_enter(int level, unsigned long fn_addr)
 	wb32_ddr_write(0x9f000160UL, 0xcc000000U | (unsigned int)level);
 	wb32_ddr_write(0x9f000164UL, (unsigned int)fn_addr);
 	wb32_ddr_write(0x9f000168UL, ++wb32_ic_seq);
-	pr_err("WB32_DIAG: IC enter lvl=%d fn=0x%08x seq=%u\n",
-	       level, (unsigned int)fn_addr, wb32_ic_seq);
+	/* NOTE: 原来每个 initcall 都 pr_err 一行，约 700 行 = 45KB，直接把
+	 * ramoops console 环形缓冲（约 47KB）填满，导致 3.8s 之后的内核日志
+	 * 和用户态 /init 的 WB32INIT 输出全部被挤掉，看不到现场。
+	 * 现在只写 DDR 槽位（0x160/0x164/0x168 记录最后一个进入的 initcall），
+	 * 把 console 空间让给真正要看的日志。
+	 */
 }
 
 static void wb32_ic_exit(int level)
