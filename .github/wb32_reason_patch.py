@@ -31,6 +31,8 @@ HELPERS = r'''
 #include <asm/barrier.h>
 #include <asm/cacheflush.h>
 #include <linux/jiffies.h>
+#include <linux/kmsg_dump.h>
+#include <linux/slab.h>
 
 static void wb32_rr(unsigned int id, const char *s)
 {
@@ -45,6 +47,38 @@ static void wb32_rr(unsigned int id, const char *s)
 			d[0x40 + i] = (unsigned char)s[i];
 		d[0x40 + i] = 0;
 	}
+	dsb(sy);
+	flush_cache_all();
+}
+
+/* 把 dmesg 尾部 24KB 直接灌进 DDR（复位后仍可读） */
+#define WB32_LB_SZ (24 * 1024)
+
+static void wb32_dumpdmesg(unsigned long phys)
+{
+	static char *lb;
+	struct kmsg_dump_iter it;
+	size_t len = 0;
+	unsigned char *d;
+	unsigned int i, chk = 0;
+	static unsigned int dseq;
+
+	if (!lb)
+		lb = kmalloc(WB32_LB_SZ, GFP_KERNEL);
+	if (!lb)
+		return;
+	kmsg_dump_rewind(&it);
+	if (!kmsg_dump_get_buffer(&it, false, lb, WB32_LB_SZ, &len) || !len)
+		return;
+	d = (unsigned char *)__va(phys);
+	memcpy(d + 16, lb, len);
+	for (i = 0; i < len; i++)
+		chk += (unsigned char)lb[i];
+	((u32 *)d)[0] = 0x474c4257U;	/* "WBLG" */
+	((u32 *)d)[1] = ++dseq;
+	((u32 *)d)[2] = (u32)len;
+	((u32 *)d)[3] = chk;
+	((u32 *)d)[4] = (u32)jiffies;
 	dsb(sy);
 	flush_cache_all();
 }
@@ -74,8 +108,8 @@ TARGETS = {
 
 DD_FILE = 'drivers/base/dd.c'
 DD_ANCHOR = '\t\tdev_dbg(dev, "Retrying from deferred list\\n");\n'
-DD_CODE = r'''
-		/* WB32_REASON: 记录最近被 deferred probe 的设备名（复位后可见） */
+DD_CODE = r"""
+		/* WB32_REASON: deferred probe 前：记录设备名 + 落盘 dmesg 到 0x9f020000 */
 		{
 			static unsigned int wb32_seqn;
 			unsigned char *dd = (unsigned char *)__va(0x9f000e00UL);
@@ -88,8 +122,9 @@ DD_CODE = r'''
 			*(volatile u32 *)__va(0x9f000df8UL) = ++wb32_seqn;
 			dsb(sy);
 			flush_cache_all();
+			wb32_dumpdmesg(0x9f020000UL);	/* 进 probe 之前的日志 */
 		}
-'''
+"""
 
 
 def insert_helpers(s):
@@ -138,6 +173,14 @@ def main():
             body = insert_helpers(s)
             s = body if body else s
             s = s.replace(DD_ANCHOR, DD_ANCHOR + DD_CODE, 1)
+            # probe 之后：再落盘一份到 0x9f030000（判断是否死在某个 probe 里面）
+            post_anchor = '\t\tbus_probe_device(dev);\n\t\tmutex_lock(&deferred_probe_mutex);'
+            if post_anchor in s:
+                s = s.replace(post_anchor,
+                              post_anchor + '\n\t\twb32_dumpdmesg(0x9f030000UL);\t/* WB32_REASON post */', 1)
+                print('[wb32_reason] dd.c post-probe dump inserted')
+            else:
+                print('[wb32_reason] dd.c post anchor missing')
             open(path, 'w').write(s)
             print('[wb32_reason] dd.c device ring inserted')
             total += 1
