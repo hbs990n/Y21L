@@ -46,19 +46,19 @@ static inline void wb32_em(int i, unsigned int v)
 MILESTONES = [
     (r'setup_arch\(&command_line\);',
      '\n\twb32_em(0, 0xa0000000U);\t/* WB32_EARLY setup_arch */',
-     'setup_arch'),
-    (r'\bmm_init\(\);',
+     'setup_arch', 'after'),
+    (r'mm_init\s*\(\s*\)\s*;',
      '\n\twb32_em(1, 0xa1000000U);\t/* WB32_EARLY mm_init */',
-     'mm_init'),
+     'mm_init', 'after'),
     (r'\bsched_init\(\);',
      '\n\twb32_em(2, 0xa2000000U);\t/* WB32_EARLY sched_init */',
-     'sched_init'),
+     'sched_init', 'after'),
     (r'\b(?:arch_call_)?rest_init\(\);',
      '\n\twb32_em(3, 0xa3000000U);\t/* WB32_EARLY rest_init */',
-     'rest_init'),
+     'rest_init', 'after'),
     (r'return kernel_execve\(init_filename',
      '\n\twb32_em(4, 0xa4000000U);\t/* WB32_EARLY exec /init */\n\t',
-     'exec'),
+     'exec', 'before'),
 ]
 
 
@@ -91,12 +91,13 @@ def main():
 
     # 4) milestone insertions (re-search each time: offsets shift)
     hits = 0
-    for pat, ins, label in MILESTONES:
+    for pat, ins, label, where in MILESTONES:
         m = re.search(pat, s)
         if not m:
             print('[wb32_early] WARNING: anchor not found: %s' % label)
             continue
-        s = s[:m.end()] + ins + s[m.end():]
+        pos = m.start() if where == 'before' else m.end()
+        s = s[:pos] + ins + s[pos:]
         hits += 1
         print('[wb32_early] milestone %s inserted' % label)
 
