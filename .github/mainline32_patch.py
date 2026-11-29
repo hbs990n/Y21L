@@ -126,8 +126,54 @@ def fix_initmem_and_tsens(root):
     print("[patch32] initmem/tsens fixes applied: %d file(s)" % changed)
 
 
+def keep_mdss_power(root):
+    """Keep the MDSS power domain (and thus MDP/DSI) alive across boot.
+
+    Background (2026-11-29): lk2nd lights up the panel in the bootloader and
+    leaves MDP/DSI/backlight fully programmed.  But the mainline gcc driver
+    initialises mdss_gdsc as an ordinary off-by-default GDSC, so the domain is
+    powered down during boot and the hardware stops scanning the framebuffer:
+    the panel keeps showing the last frame drawn by LK (frozen "ghost" image).
+
+    For display debugging we want the bootloader state to survive, so mark the
+    mdss GDSC ALWAYS_ON: gdsc_init() then powers it on and keeps it on
+    (see drivers/clk/qcom/gdsc.c: "If ALWAYS_ON GDSCs are not ON, turn them ON").
+    """
+    p = os.path.join(root, "drivers/clk/qcom/gcc-msm8916.c")
+    if not os.path.exists(p):
+        print("[patch32] WARN: gcc-msm8916.c not found, skip mdss power keep")
+        return
+    s = open(p).read()
+    if "WB32 debug: keep bootloader display alive" in s:
+        print("[patch32] mdss ALWAYS_ON already applied")
+        return
+
+    old = ("static struct gdsc mdss_gdsc = {\n"
+           "\t.gdscr = 0x4d078,\n"
+           "\t.pd = {\n"
+           "\t\t.name = \"mdss\",\n"
+           "\t},\n"
+           "\t.pwrsts = PWRSTS_OFF_ON,\n"
+           "};")
+    new = ("static struct gdsc mdss_gdsc = {\n"
+           "\t.gdscr = 0x4d078,\n"
+           "\t.pd = {\n"
+           "\t\t.name = \"mdss\",\n"
+           "\t},\n"
+           "\t.pwrsts = PWRSTS_OFF_ON,\n"
+           "\t/* WB32 debug: keep bootloader display alive */\n"
+           "\t.flags = ALWAYS_ON,\n"
+           "};")
+    if old not in s:
+        print("[patch32] WARN: mdss_gdsc definition not matched, skip")
+        return
+    open(p, "w").write(s.replace(old, new, 1))
+    print("[patch32] gcc-msm8916.c: mdss_gdsc marked ALWAYS_ON")
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         fail("usage: mainline32_patch.py <linux-tree>")
     patch(sys.argv[1])
     fix_initmem_and_tsens(sys.argv[1])
+    keep_mdss_power(sys.argv[1])
