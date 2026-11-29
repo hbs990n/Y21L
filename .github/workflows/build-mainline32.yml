@@ -25,11 +25,33 @@ jobs:
             ccache-mainline32-
             ccache-mainline-
 
-      - name: 拉取 msm8916-mainline 内核（wip/msm8916/7.0）
+      - name: 恢复内核源码缓存（干净的原始树，不含补丁/编译产物）
+        id: cache-src
+        uses: actions/cache@v4
+        with:
+          path: mlinux-src-cache
+          key: mlinux-src-wip-msm8916-7.0-v1
+
+      - name: 首次拉取内核源码到缓存目录（仅 cache miss 时执行）
+        if: steps.cache-src.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 --branch wip/msm8916/7.0 \
-            https://github.com/msm8916-mainline/linux.git mlinux32
+            https://github.com/msm8916-mainline/linux.git mlinux-src-cache
+          git -C mlinux-src-cache log -1 --oneline
+
+      - name: 从本地缓存克隆干净源码到工作目录（秒级，保证补丁每次从原始树注入）
+        run: |
+          # 校验缓存有效（cache hit 但内容损坏时回退到远程 clone）
+          if [ ! -d mlinux-src-cache/.git ]; then
+            echo "缓存无效，回退远程 clone"
+            rm -rf mlinux-src-cache
+            git clone --depth 1 --branch wip/msm8916/7.0 \
+              https://github.com/msm8916-mainline/linux.git mlinux-src-cache
+          fi
+          rm -rf mlinux32
+          git clone --local --shared mlinux-src-cache mlinux32
           git -C mlinux32 log -1 --oneline
+          echo "本地克隆完成：$(du -sh mlinux32 | cut -f1)"
 
       - name: 注入 32 位配置与 vivo Y21L DTS
         run: |
