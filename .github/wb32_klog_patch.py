@@ -54,6 +54,7 @@ PROBE_CODE = r'''
 #include <linux/device.h>        /* WB32: bus_for_each_dev */
 #include <linux/platform_device.h> /* WB32: platform_bus_type */
 #include <linux/pid.h>           /* WB32: pid_task/find_vpid */
+#include <linux/jiffies.h>       /* WB32: rawlog 时间戳 */
 
 #define WB_KLOG_DEV      "/dev/mmcblk0p30"   /* GPT "reserved", 10MB, unused */
 #define WB_KLOG_MAGIC    0x4c4b4257U          /* "WBKL" little-endian */
@@ -107,6 +108,37 @@ static int wb32_task_seen(const char *prefix)
 static inline void wb32_klog_wr(unsigned long phys, unsigned int val)
 {
 	*(volatile u32 *)__va(phys) = val;
+	dsb(sy);
+	flush_cache_all();
+}
+
+/* ---- WB32: 整段 dmesg 裸灌 DDR（复位后仍可读） ----
+ * reserved 窗口已扩到 256KB，本通道用上半区 0x9f020000..0x9f03ffff。
+ * 布局：[0]=magic "WBLG"  [1]=seq  [2]=len  [3]=chk  [16..]=文本
+ */
+#define WB32_RAW_BASE  0x9f020000UL
+#define WB32_RAW_MAGIC 0x474c4257U
+#define WB32_RAW_MAX   (24 * 1024)	/* 尾部 24KB，readl 遍历约 3 分钟 */
+
+static void wb32_rawlog(const char *buf, unsigned int len)
+{
+	static unsigned int rseq;
+	unsigned char *d;
+	unsigned int i, chk = 0;
+
+	if (len > WB32_RAW_MAX) {	/* 只留最新的一段 */
+		buf += len - WB32_RAW_MAX;
+		len = WB32_RAW_MAX;
+	}
+	d = (unsigned char *)__va(WB32_RAW_BASE);
+	memcpy(d + 16, buf, len);
+	for (i = 0; i < len; i++)
+		chk += (unsigned char)buf[i];
+	((u32 *)d)[0] = WB32_RAW_MAGIC;
+	((u32 *)d)[1] = ++rseq;
+	((u32 *)d)[2] = len;
+	((u32 *)d)[3] = chk;
+	((u32 *)d)[4] = (u32)jiffies;	/* 最后一次落盘的时刻 */
 	dsb(sy);
 	flush_cache_all();
 }
@@ -272,23 +304,26 @@ static int wb32_klog_thread(void *arg)
 	}
 	hdr = (struct wb_klog_hdr *)buf;
 
-	/* Let block layer / devtmpfs settle before first write. */
+	/* WB32: 尽量早起（复位只有 2~3 秒窗口），首次只等 200ms。 */
 	set_current_state(TASK_INTERRUPTIBLE);
-	schedule_timeout(HZ * 4);
+	schedule_timeout(HZ / 5);
 
 	while (!kthread_should_stop()) {
-		/* WB32: scan userspace milestones every round (cheap). */
-		wb32_scan_userspace(seq);
-		/* WB32: 把用户态 /probe.log 转储到 DDR 槽位 */
-		wb32_dump_probe_log();
-		/* WB32: 未绑定驱动的 platform 设备 + PID1 comm -> DDR */
-		wb32_dump_unbound();
+		/* WB32: 重活（task walk / probe.log / unbound 名单）每 20 轮一次，
+		 * 否则每 200ms 一轮开销太大，也会把 dmesg 自己刷满。 */
+		if ((seq % 20) == 0) {
+			wb32_scan_userspace(seq);
+			wb32_dump_probe_log();
+			wb32_dump_unbound();
+		}
 
 		/* Snapshot the youngest dmesg records. */
 		kmsg_dump_rewind(&iter);
 		if (kmsg_dump_get_buffer(&iter, false,
 					 buf + sizeof(*hdr), WB_KLOG_BUFSZ, &len) &&
 		    len > 16) {
+			/* WB32: 整段 dmesg 裸灌 DDR 0x9f020000，复位后仍可读 */
+			wb32_rawlog(buf + sizeof(*hdr), (unsigned int)len);
 			/* DDR stage mark (safe here: long after paging_init). */
 			wb32_klog_wr(WB_KLOG_RAMMARK, 0xa2000000U | (seq & 0xff));
 
@@ -300,6 +335,8 @@ static int wb32_klog_thread(void *arg)
 				csum += (unsigned char)buf[sizeof(*hdr) + i];
 			hdr->csum = csum;
 
+			/* eMMC 只每 20 轮试一次：失败会 pr_err，太勤会把 dmesg 刷满 */
+			if ((seq % 20) == 1) {
 			filp = filp_open(WB_KLOG_DEV, O_WRONLY, 0);
 			if (!IS_ERR(filp)) {
 				pos = 0;
@@ -311,9 +348,10 @@ static int wb32_klog_thread(void *arg)
 				pr_err("WB32_KLOG: filp_open %s failed (%ld)\n",
 				       WB_KLOG_DEV, PTR_ERR(filp));
 			}
+			}
 		}
 		set_current_state(TASK_INTERRUPTIBLE);
-		schedule_timeout((HZ * 3) / 2);   /* 1.5s */
+		schedule_timeout(HZ / 5);   /* 200ms */
 	}
 	vfree(buf);
 	return 0;
