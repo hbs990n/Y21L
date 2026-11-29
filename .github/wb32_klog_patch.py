@@ -93,6 +93,21 @@ static int wb32_task_seen(const char *prefix)
 	return 0;
 }
 
+/* WB32: 这块 DDR 是走 dcache 的线性映射，裸 store 只落在 cache 里，回到
+ * LK（热复位、cache 丢失）读到的还是旧内容 —— 之前 0x3f8/0x400 一直读到
+ * 0xaa 垃圾就是这个原因。diag 补丁的 wb32_ddr_write() 每次都 flush_cache_all()，
+ * 所以它写的槽位（0x100..0x1f0）一直很干净。这里照做。
+ */
+#include <asm/cacheflush.h>
+#include <asm/barrier.h>
+
+static inline void wb32_klog_wr(unsigned long phys, unsigned int val)
+{
+	*(volatile u32 *)__va(phys) = val;
+	dsb(sy);
+	flush_cache_all();
+}
+
 static void wb32_scan_userspace(unsigned int round)
 {
 	struct task_struct *p;
@@ -102,25 +117,25 @@ static void wb32_scan_userspace(unsigned int round)
 	for_each_process(p)
 		ntasks++;
 	if (wb32_task_seen("init"))
-		*(volatile u32 *)__va(WB32_SLOT_INIT) = 0xe2000001U;
+		wb32_klog_wr(WB32_SLOT_INIT, 0xe2000001U);
 	if (wb32_task_seen("adbd"))
-		*(volatile u32 *)__va(WB32_SLOT_ADBD) = 0xe2000002U;
+		wb32_klog_wr(WB32_SLOT_ADBD, 0xe2000002U);
 	if (wb32_task_seen("vold"))
-		*(volatile u32 *)__va(WB32_SLOT_VOLD) = 0xe2000003U;
+		wb32_klog_wr(WB32_SLOT_VOLD, 0xe2000003U);
 	if (wb32_task_seen("zygote"))
-		*(volatile u32 *)__va(WB32_SLOT_ZYGOTE) = 0xe2000004U;
+		wb32_klog_wr(WB32_SLOT_ZYGOTE, 0xe2000004U);
 	if (wb32_task_seen("servicemana"))
-		*(volatile u32 *)__va(WB32_SLOT_SVC) = 0xe2000005U;
+		wb32_klog_wr(WB32_SLOT_SVC, 0xe2000005U);
 	rcu_read_unlock();
 
-	*(volatile u32 *)__va(WB32_SLOT_TASKS) = 0xe4000000U | (ntasks & 0xfff);
-	*(volatile u32 *)__va(WB32_SLOT_ROUND) = 0xe1000000U | (round & 0xff);
+	wb32_klog_wr(WB32_SLOT_TASKS, 0xe4000000U | (ntasks & 0xfff));
+	wb32_klog_wr(WB32_SLOT_ROUND, 0xe1000000U | (round & 0xff));
 
 	/* Probe eMMC block device without holding any lock. */
 	{
 		struct file *f = filp_open("/dev/mmcblk0", O_RDONLY, 0);
 		if (!IS_ERR(f)) {
-			*(volatile u32 *)__va(WB32_SLOT_MMC) = 0xe3000001U;
+			wb32_klog_wr(WB32_SLOT_MMC, 0xe3000001U);
 			filp_close(f, NULL);
 		}
 	}
@@ -151,7 +166,7 @@ static void wb32_dump_probe_log(void)
 
 	f = filp_open("/probe.log", O_RDONLY, 0);
 	if (IS_ERR(f)) {
-		*(volatile u32 *)__va(WB32_LOG_MARK) = 0xa5ff00eeU;
+		wb32_klog_wr(WB32_LOG_MARK, 0xa5ff00eeU);
 		return;
 	}
 	n = kernel_read(f, kb, WB32_LOG_MAX, &pos);
@@ -161,9 +176,11 @@ static void wb32_dump_probe_log(void)
 	for (i = 0; i < WB32_LOG_WORDS; i++) {
 		unsigned int c0 = (2 * i < n) ? (unsigned char)kb[2 * i] : 0;
 		unsigned int c1 = (2 * i + 1 < n) ? (unsigned char)kb[2 * i + 1] : 0;
-		*(volatile u32 *)__va(WB32_LOG_BASE + 4 * i) = c0 | (c1 << 8);
+		*(volatile u32 *)__va(WB32_LOG_BASE + 4 * i) = c0 | (c1 << 8);  /* bulk, 末尾统一 flush */
 	}
-	*(volatile u32 *)__va(WB32_LOG_MARK) = 0xa5000000U | ((unsigned int)n & 0xffff);
+	dsb(sy);
+	flush_cache_all();
+	wb32_klog_wr(WB32_LOG_MARK, 0xa5000000U | ((unsigned int)n & 0xffff));
 }
 
 struct wb_klog_hdr {
@@ -207,8 +224,7 @@ static int wb32_klog_thread(void *arg)
 					 buf + sizeof(*hdr), WB_KLOG_BUFSZ, &len) &&
 		    len > 16) {
 			/* DDR stage mark (safe here: long after paging_init). */
-			*(volatile u32 *)__va(WB_KLOG_RAMMARK) =
-				0xa2000000U | (seq & 0xff);
+			wb32_klog_wr(WB_KLOG_RAMMARK, 0xa2000000U | (seq & 0xff));
 
 			hdr->magic = WB_KLOG_MAGIC;
 			hdr->seq = ++seq;
