@@ -85,6 +85,12 @@ jobs:
           python3 .github/wb32_early_patch.py mlinux32
           grep -n 'WB32_EARLY' mlinux32/init/main.c | head -20
 
+      - name: 注入 WB32 复位原因记录器（直接写在 reboot/thermal/panic 路径里）
+        run: |
+          python3 .github/wb32_reason_patch.py mlinux32
+          grep -rn 'WB32_REASON' mlinux32/kernel/reboot.c mlinux32/kernel/panic.c \
+            mlinux32/drivers/thermal/thermal_core.c mlinux32/drivers/base/dd.c | head -20
+
       - name: 配置（console + framebuffer + pstore + mmc）
         run: |
           cd mlinux32
