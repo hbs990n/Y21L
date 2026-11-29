@@ -11,9 +11,9 @@
  *
  * This driver reuses that pipeline instead of rebuilding it:
  *
- *   - the pipe geometry (size/stride/format/framebuffer address) is read
- *     back from the still-running MDP RGB0 registers, so the same code
- *     works with the stock LK and with lk2nd;
+ *   - the pipe geometry (size/stride/framebuffer address) is read back from
+ *     the still-running MDP RGB0 registers, so the same code works with the
+ *     stock LK and with lk2nd;
  *   - the buffer is mapped into /dev/fb0 so the kernel (fbcon) and
  *     userspace can draw into it;
  *   - a timer re-arms CTL_START a few dozen times per second, which is the
@@ -24,6 +24,10 @@
  * The mdss GDSC must stay powered (see the ALWAYS_ON patch in
  * mainline32_patch.py) and the bootloader clocks must survive
  * (clk_ignore_unused/pd_ignore_unused on the command line).
+ *
+ * Rendering primitives are implemented here instead of using cfb_*/sys_*:
+ * the fb helper libraries are optional Kconfig symbols, and 24bpp fonts are
+ * only supported by the sys_* family, which is not always selectable.
  */
 
 #include <linux/module.h>
@@ -55,13 +59,15 @@
 struct splashfb {
 	struct fb_info *info;
 	void __iomem *mdp;
-	void __iomem *screen;
+	u8 *screen;
 	unsigned long phys;
 	unsigned int w, h, bpp, stride;
 	struct timer_list timer;
 	u32 palette[16];
 	bool running;
 };
+
+static struct splashfb *splash_priv;
 
 static unsigned long splash_addr = SPLASHFB_DEF_ADDR;
 module_param_named(addr, splash_addr, ulong, 0444);
@@ -87,7 +93,7 @@ MODULE_PARM_DESC(refresh_ms, "autorefresh period in milliseconds (0 disables)");
  */
 static void splash_kick(struct splashfb *sf)
 {
-	if (!sf->running || !sf->mdp)
+	if (!sf || !sf->running || !sf->mdp)
 		return;
 	writel_relaxed(1, sf->mdp + MDP_CTL0_START);
 	/* make sure the write reaches the block before we return */
@@ -96,31 +102,101 @@ static void splash_kick(struct splashfb *sf)
 
 static void splash_timer_fn(struct timer_list *t)
 {
-	struct splashfb *sf = from_timer(sf, t, timer);
+	struct splashfb *sf = splash_priv;
 
 	splash_kick(sf);
 
-	if (splash_refresh_ms)
+	if (sf && splash_refresh_ms)
 		mod_timer(&sf->timer,
 			  jiffies + msecs_to_jiffies(splash_refresh_ms));
 }
 
+/* TRUECOLOR consoles pass a palette index, everything else a raw pixel. */
+static inline u32 splash_color(struct fb_info *info, u32 color)
+{
+	if (info->fix.visual == FB_VISUAL_TRUECOLOR ||
+	    info->fix.visual == FB_VISUAL_DIRECTCOLOR)
+		return ((u32 *)info->pseudo_palette)[color & 0x0f];
+	return color;
+}
+
+static inline void splash_put_pixel(u8 *p, unsigned int bytes, u32 color)
+{
+	p[0] = color & 0xff;
+	p[1] = (color >> 8) & 0xff;
+	p[2] = (color >> 16) & 0xff;
+	if (bytes == 4)
+		p[3] = (color >> 24) & 0xff;
+}
+
 static void splash_fillrect(struct fb_info *info, const struct fb_fillrect *rect)
 {
-	sys_fillrect(info, rect);
-	splash_kick(info->par);
+	struct splashfb *sf = info->par;
+	unsigned int bytes = sf->bpp >> 3;
+	u32 color = splash_color(info, rect->color);
+	unsigned int y, x;
+
+	for (y = 0; y < rect->height; y++) {
+		u8 *p = sf->screen + (rect->dy + y) * sf->stride +
+			rect->dx * bytes;
+
+		for (x = 0; x < rect->width; x++, p += bytes)
+			splash_put_pixel(p, bytes, color);
+	}
+	splash_kick(sf);
 }
 
 static void splash_copyarea(struct fb_info *info, const struct fb_copyarea *area)
 {
-	sys_copyarea(info, area);
-	splash_kick(info->par);
+	struct splashfb *sf = info->par;
+	unsigned int bytes = sf->bpp >> 3;
+	unsigned int len = area->width * bytes;
+	unsigned int y;
+
+	if (area->dy <= area->sy) {
+		for (y = 0; y < area->height; y++) {
+			memmove(sf->screen + (area->dy + y) * sf->stride +
+					area->dx * bytes,
+				sf->screen + (area->sy + y) * sf->stride +
+					area->sx * bytes, len);
+		}
+	} else {
+		for (y = area->height; y-- > 0;) {
+			memmove(sf->screen + (area->dy + y) * sf->stride +
+					area->dx * bytes,
+				sf->screen + (area->sy + y) * sf->stride +
+					area->sx * bytes, len);
+		}
+	}
+	splash_kick(sf);
 }
 
+/* 1bpp source (the console font) expanded to 24/32bpp pixels. */
 static void splash_imageblit(struct fb_info *info, const struct fb_image *image)
 {
-	sys_imageblit(info, image);
-	splash_kick(info->par);
+	struct splashfb *sf = info->par;
+	unsigned int bytes = sf->bpp >> 3;
+	u32 fg = splash_color(info, image->fg_color);
+	u32 bg = splash_color(info, image->bg_color);
+	const u8 *src = image->data;
+	unsigned int y, x;
+
+	if (image->depth != 1)
+		return;
+
+	for (y = 0; y < image->height; y++) {
+		u8 *p = sf->screen + (image->dy + y) * sf->stride +
+			image->dx * bytes;
+		u8 bits = 0;
+
+		for (x = 0; x < image->width; x++, p += bytes) {
+			if ((x & 7) == 0)
+				bits = *src++;
+			splash_put_pixel(p, bytes, (bits & 0x80) ? fg : bg);
+			bits <<= 1;
+		}
+	}
+	splash_kick(sf);
 }
 
 static int splash_check_var(struct fb_var_screeninfo *var, struct fb_info *info)
@@ -197,12 +273,12 @@ static void splash_inherit_geometry(struct splashfb *sf)
 
 	if ((size & 0xffff) >= 200 && (size & 0xffff) <= 4096 &&
 	    (size >> 16) >= 200 && (size >> 16) <= 4096 && stride) {
-		unsigned int bpp = (unsigned int)((unsigned long)stride * 8 /
-						  (size & 0xffff));
+		unsigned int w = size & 0xffff;
+		unsigned int bpp = (unsigned int)((unsigned long)stride * 8 / w);
 
 		if ((bpp == 24 || bpp == 32) &&
-		    stride >= ((size & 0xffff) * bpp / 8)) {
-			sf->w = size & 0xffff;
+		    stride >= (w * bpp / 8)) {
+			sf->w = w;
 			sf->h = size >> 16;
 			sf->bpp = bpp;
 			sf->stride = stride;
@@ -249,11 +325,12 @@ static int __init splashfb_init(void)
 
 	splash_inherit_geometry(sf);
 
-	/* keep the line length 4-byte aligned, the pipe stride must match it */
-	sf->stride = (sf->w * sf->bpp / 8 + 3) & ~3u;
+	/* keep whatever padding the bootloader used, but never go below that */
+	if (sf->stride < sf->w * sf->bpp / 8)
+		sf->stride = (sf->w * sf->bpp / 8 + 3) & ~3u;
 	size = (unsigned long)sf->stride * sf->h;
 
-	sf->screen = ioremap_wc(sf->phys, PAGE_ALIGN(size));
+	sf->screen = (u8 *)ioremap_wc(sf->phys, PAGE_ALIGN(size));
 	if (!sf->screen) {
 		pr_err("msm8916-splashfb: cannot map framebuffer at %08lx\n",
 		       sf->phys);
@@ -264,7 +341,7 @@ static int __init splashfb_init(void)
 	info->screen_base = (char __iomem *)sf->screen;
 	info->screen_size = size;
 	info->fbops = &splash_ops;
-	info->flags = FBINFO_DEFAULT;
+	info->flags = 0;
 	info->pseudo_palette = sf->palette;
 
 	strscpy(info->fix.id, "msm8916-splash", sizeof(info->fix.id));
@@ -293,6 +370,8 @@ static int __init splashfb_init(void)
 		info->var.transp.length = 8;
 	}
 	info->var.vmode = FB_VMODE_NONINTERLACED;
+
+	splash_priv = sf;
 
 	ret = register_framebuffer(info);
 	if (ret) {
