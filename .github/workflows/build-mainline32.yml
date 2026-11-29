@@ -124,6 +124,13 @@ jobs:
                          --enable CONFIG_MMC_BLOCK \
                          --disable CONFIG_DRM_MSM \
                          --disable CONFIG_QCOM_TSENS \
+                         --enable CONFIG_USB_GADGET \
+                         --enable CONFIG_USB_CHIPIDEA \
+                         --enable CONFIG_USB_CHIPIDEA_UDC \
+                         --enable CONFIG_USB_LIBCOMPOSITE \
+                         --enable CONFIG_USB_F_ACM \
+                         --enable CONFIG_USB_F_SERIAL \
+                         --enable CONFIG_USB_G_SERIAL \
                          --set-val CONFIG_LOG_BUF_SHIFT 19
           make olddefconfig
           echo "===== 关键 config 检查 ====="
@@ -131,7 +138,9 @@ jobs:
                    CONFIG_DRM_SIMPLEDRM CONFIG_FB_SIMPLE \
                    CONFIG_FRAMEBUFFER_CONSOLE CONFIG_DUMMY_CONSOLE CONFIG_VT \
                    CONFIG_PSTORE CONFIG_PSTORE_RAM CONFIG_PSTORE_CONSOLE \
-                   CONFIG_MMC_SDHCI_MSM CONFIG_MMC_BLOCK CONFIG_QCOM_TSENS; do
+                   CONFIG_MMC_SDHCI_MSM CONFIG_MMC_BLOCK CONFIG_QCOM_TSENS \
+                   CONFIG_USB_GADGET CONFIG_USB_CHIPIDEA CONFIG_USB_G_SERIAL \
+                   CONFIG_USB_LIBCOMPOSITE; do
             grep -E "^$k=" .config || echo "[warn] $k 未生效"
           done
 
