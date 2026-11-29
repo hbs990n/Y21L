@@ -57,11 +57,15 @@ SKIP_GENL_INIT = False
 
 # Diagnostic switch: make deferred_probe_initcall() a no-op right after its
 # entry probe.  It is the last initcall (late_initcall, level 7) and is where
-# EPROBE_DEFER devices such as eMMC 7824900.mmc (-517) get retried.  The boot
-# reached level 7 / seq 527 and then looped, so skipping it here tests whether
-# this deferred-probe retry work is the direct cause of the reboot loop.
-# Set False to restore normal behaviour.
-SKIP_DEFERRED_PROBE_INITCALL = True
+# EPROBE_DEFER devices such as eMMC 7824900.mmc (-517) get retried.
+# Full no-op made all initcalls complete BUT the device still rebooted: with
+# initcalls_done/driver_deferred_probe_enable never set, deferred devices are
+# never retried, so Android init cannot mount eMMC partitions.  Do NOT fully
+# skip it.  Instead use SKIP_DEFERRED_FLUSH below: keep the real enable/trigger
+# logic but drop the two blocking flush_work() calls (the actual hang at
+# seq 527), letting deferred probing run asynchronously in the background.
+SKIP_DEFERRED_PROBE_INITCALL = False
+SKIP_DEFERRED_FLUSH = True
 
 
 def fail(msg):
@@ -98,7 +102,7 @@ void wb32_diag_writel(unsigned long phys, unsigned int val)
 EXPORT_SYMBOL_GPL(wb32_diag_writel);
 
 static unsigned int wb32_ic_seq;
-static void __init wb32_ic_enter(int level, unsigned long fn_addr)
+static void wb32_ic_enter(int level, unsigned long fn_addr)
 {
 	wb32_ddr_write(0x9f000160UL, 0xcc000000U | (unsigned int)level);
 	wb32_ddr_write(0x9f000164UL, (unsigned int)fn_addr);
@@ -107,7 +111,7 @@ static void __init wb32_ic_enter(int level, unsigned long fn_addr)
 	       level, (unsigned int)fn_addr, wb32_ic_seq);
 }
 
-static void __init wb32_ic_exit(int level)
+static void wb32_ic_exit(int level)
 {
 	wb32_ddr_write(0x9f00016cUL, 0xdd000000U | (unsigned int)level);
 }
@@ -122,7 +126,12 @@ def patch_main(s):
 \t(void)phys;
 \tpr_err("WB32:%s=0x%08x\\n", tag, magic);
 }'''
-    new_fn = '''static void __init wb32_mark(unsigned long phys, unsigned int magic, const char *tag)
+    # IMPORTANT: no __init here.  probe32_patch instruments kernel_init() with
+    # wb32_mark() calls that run AFTER free_initmem() has reclaimed the whole
+    # __init section (e.g. the run_init_process probe at 0x9f00015c).  Calling
+    # an __init helper there jumps into freed memory ("Code: e7fddef0" BKPT)
+    # and panics init -> reboot after panic=5.  Keep this helper resident.
+    new_fn = '''static void wb32_mark(unsigned long phys, unsigned int magic, const char *tag)
 {
 \tif (magic == 0xA1000002U)
 \t\twb32_ddr_ready = 1;      /* setup_arch() ran paging_init() */
@@ -138,11 +147,22 @@ def patch_main(s):
         fail('wb32_mark body not found (probe32_patch not applied?)')
 
     # 1b) insert helpers right before wb32_mark definition (only once).
+    #     Accept either the pre-fix (__init) or resident form as anchor.
     if 'static int wb32_ddr_ready;' not in s:
-        idx = s.find('static void __init wb32_mark(')
+        idx = s.find('static void wb32_mark(')
+        if idx < 0:
+            idx = s.find('static void __init wb32_mark(')
         if idx < 0:
             fail('wb32_mark definition not found for helper insert')
         s = s[:idx] + HELPERS + '\n' + s[idx:]
+
+    # 1b2) wb32_level() is also emitted by probe32_patch with __init and is
+    #     referenced from do_initcall_level(); drop __init for symmetry so no
+    #     post-free_initmem call can ever land in reclaimed init memory.
+    s = s.replace('void __init wb32_level(int level);',
+                  'void wb32_level(int level);')
+    s = s.replace('void __init wb32_level(int level)\n',
+                  'void wb32_level(int level)\n')
 
     # 1c) trace every individual initcall inside do_initcall_level().
     #     Kernels differ: some call do_one_initcall(*fn), newer ones
@@ -424,14 +444,25 @@ def patch_deferred_probe(s):
     # Advance a cursor after each insertion: the same anchor appears twice
     # inside this function, and a plain replace() would hit the one we just
     # injected again instead of the real second occurrence.
+    #
+    # When SKIP_DEFERRED_FLUSH is set, replace the blocking flush_work() calls
+    # with a no-op marker (keep the probe after them).  This preserves the real
+    # deferred-probe enable/trigger/initcalls_done logic so eMMC (-517) devices
+    # DO get retried, but avoids the synchronous wait that hung at seq 527.
     pos = 0
     for needle, i in steps:
         k = body.find(needle, pos)
         if k < 0:
             fail('dd.c: deferred body anchor not found: %r' % needle)
-        ins = '\n' + _deferred_mark(i)
-        body = body[:k + len(needle)] + ins + body[k + len(needle):]
-        pos = k + len(needle) + len(ins)
+        if SKIP_DEFERRED_FLUSH and 'flush_work' in needle:
+            replacement = ('\t/* WB32_DIAG: flush_work skipped (async deferred '
+                           'probe) */\n' + _deferred_mark(i))
+            body = body[:k] + replacement + body[k + len(needle):]
+            pos = k + len(replacement)
+        else:
+            ins = '\n' + _deferred_mark(i)
+            body = body[:k + len(needle)] + ins + body[k + len(needle):]
+            pos = k + len(needle) + len(ins)
 
     tail = '\n' + _deferred_mark(7) + tail
     return s[:m.start()] + head + body + tail + s[m.end():], True
