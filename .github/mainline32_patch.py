@@ -73,7 +73,61 @@ def patch(root):
         print("[patch32] Makefile entry already present")
 
 
+def fix_initmem_and_tsens(root):
+    """Two fixes for the deferred-probe Oops seen on 2026-11-29 17:5x.
+
+    Symptom (build10, real pstore text):
+        Unable to handle kernel paging request at virtual address c0e25918
+        [c0e25918] *pgd=... (bad)
+        Internal error: Oops: 8000000d [#0] SMP ARM
+        Workqueue: events_unbound deferred_probe_work_func
+        PC is at init_common+0x0/0x558
+        LR is at tsens_probe+0x148/0x4a8
+        note: kworker/u16:2[57] exited with irqs disabled
+
+    c0e25918 lies inside __init_begin..__init_end (0xc0e00000..0xc0f00000),
+    i.e. init_common() is annotated __init but tsens_probe() calls it from
+    deferred probe, which runs *after* free_initmem() unmapped and poisoned
+    .init.text.  The oopsing deferred-probe worker dies, so every other
+    deferred device (-517 EPROBE_DEFER) is never retried -> no block devices.
+
+    Fix A (proper): drop __init from init_common() and its prototype.
+    Fix B (belt and braces, for this debug kernel only): make free_initmem()
+    a no-op so .init.text stays mapped; costs 1.2MB of RAM and masks every
+    other "init function called from probe" bug in the tree.
+    """
+    qcom = os.path.join(root, "drivers/thermal/qcom")
+    changed = 0
+    for fn in ("tsens-common.c", "tsens.h"):
+        p = os.path.join(qcom, fn)
+        if not os.path.exists(p):
+            continue
+        s = open(p).read()
+        n = s.replace("__init init_common", "init_common")
+        if n != s:
+            open(p, "w").write(n)
+            changed += 1
+            print("[patch32] %s: removed __init from init_common" % fn)
+
+    p = os.path.join(root, "arch/arm/mm/init.c")
+    if os.path.exists(p):
+        s = open(p).read()
+        anchor = "void free_initmem(void)\n{"
+        if anchor in s and "WB32 debug: keep .init.text" not in s:
+            s = s.replace(
+                anchor,
+                "void free_initmem(void)\n{\n"
+                "\t/* WB32 debug: keep .init.text mapped and unpoisoned so\n"
+                "\t * deferred probe cannot jump into freed init memory.\n"
+                "\t */\n\treturn;\n", 1)
+            open(p, "w").write(s)
+            changed += 1
+            print("[patch32] arch/arm/mm/init.c: free_initmem() disabled")
+    print("[patch32] initmem/tsens fixes applied: %d file(s)" % changed)
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         fail("usage: mainline32_patch.py <linux-tree>")
     patch(sys.argv[1])
+    fix_initmem_and_tsens(sys.argv[1])
