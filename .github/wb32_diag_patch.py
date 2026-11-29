@@ -46,11 +46,13 @@ GENETLINK = os.path.join(ROOT, 'net', 'netlink', 'genetlink.c')
 MARK = 'WB32_DIAG: blackbox probes active'
 
 # Diagnostic switch: make genl_init() a no-op right after its entry probe.
-# genl_init (core_initcall, seq 61) is the suspected hang point. Returning 0
-# here skips all generic-netlink registration; if the kernel then advances
-# past initcall level 1, genl_init is confirmed as the blocker. Set False to
-# restore normal behaviour.
-SKIP_GENL_INIT = True
+# NOTE (2026-11-29): the old "hang at genl_init" was a false alarm caused by
+# a missing-brace bug in the initcall probe injection (do_one_initcall ran
+# once after the loop with an out-of-range fn). genl_init itself is fine.
+# Skipping it here leaves generic-netlink uninitialised, which then makes
+# downstream users such as netdev_genl_init() hang in genl_register_family().
+# Keep False so genl initialises normally.
+SKIP_GENL_INIT = False
 
 
 def fail(msg):
