@@ -80,6 +80,11 @@ jobs:
           python3 .github/wb32_klog_patch.py mlinux32
           grep -n 'WB32_KLOG' mlinux32/init/main.c | head -20
 
+      - name: 注入 WB32 极早期里程碑（.data，热复位后 LK 直接 readl）
+        run: |
+          python3 .github/wb32_early_patch.py mlinux32
+          grep -n 'WB32_EARLY' mlinux32/init/main.c | head -20
+
       - name: 配置（console + framebuffer + pstore + mmc）
         run: |
           cd mlinux32
