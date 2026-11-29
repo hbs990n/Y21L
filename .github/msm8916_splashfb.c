@@ -25,9 +25,10 @@
  * mainline32_patch.py) and the bootloader clocks must survive
  * (clk_ignore_unused/pd_ignore_unused on the command line).
  *
- * Rendering primitives are implemented here instead of using cfb_*/sys_*:
- * the fb helper libraries are optional Kconfig symbols, and 24bpp fonts are
- * only supported by the sys_* family, which is not always selectable.
+ * Rendering primitives are implemented here instead of using the cfb and
+ * sys helper libraries: the latter are optional Kconfig symbols, and 24bpp
+ * fonts are only supported by the sys family, which is not always
+ * selectable.
  */
 
 #include <linux/module.h>
