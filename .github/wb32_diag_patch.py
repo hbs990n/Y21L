@@ -45,6 +45,13 @@ CPUIDLE = os.path.join(ROOT, 'drivers', 'cpuidle', 'cpuidle.c')
 GENETLINK = os.path.join(ROOT, 'net', 'netlink', 'genetlink.c')
 MARK = 'WB32_DIAG: blackbox probes active'
 
+# Diagnostic switch: make genl_init() a no-op right after its entry probe.
+# genl_init (core_initcall, seq 61) is the suspected hang point. Returning 0
+# here skips all generic-netlink registration; if the kernel then advances
+# past initcall level 1, genl_init is confirmed as the blocker. Set False to
+# restore normal behaviour.
+SKIP_GENL_INIT = True
+
 
 def fail(msg):
     print('[wb32_diag] ERROR: ' + msg)
@@ -305,7 +312,14 @@ def patch_genetlink(s):
     m = re.search(r'(static int __init genl_init\(void\)\s*\n\{\n)', s)
     if not m:
         fail('genetlink.c: genl_init anchor not found')
-    s = s[:m.end()] + _genl_mark(0) + '\n' + s[m.end():]
+    entry = _genl_mark(0) + '\n'
+    if SKIP_GENL_INIT:
+        # Bail out immediately AFTER the entry probe: skip netlink registration
+        # to test whether genl_init is the initcall hang point. Keep the probe
+        # first so 0x9f0001c0 still records that we reached genl_init.
+        entry += ('\tpr_err("WB32_DIAG: genl_init SKIPPED (no-op)\\n");\n'
+                  '\treturn 0;\n')
+    s = s[:m.end()] + entry + s[m.end():]
 
     m = re.search(r'(int genl_register_family\(struct genl_family \*family\)\s*\n\{\n)', s)
     if not m:
