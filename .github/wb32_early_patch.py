@@ -85,8 +85,16 @@ def main():
     s = s[:body] + entry + tail
     print('[wb32_early] entry counter inserted')
 
-    # 3) insert globals just before the function definition
-    s = s[:fn.start()] + GLOBALS + s[fn.start():]
+    # 3) insert globals right after the first block of #includes (file top).
+    #    Must NOT be near __initdata/__read_mostly declarations: gcc then
+    #    reports "causes a section type conflict with set_reset_devices".
+    head = s[:4000]
+    idx = head.rfind('#include')
+    if idx < 0:
+        print('[wb32_early] ERROR: no early #include found')
+        sys.exit(1)
+    end = s.index('\n', idx) + 1
+    s = s[:end] + GLOBALS + s[end:]
     print('[wb32_early] globals inserted')
 
     # 4) milestone insertions (re-search each time: offsets shift)
