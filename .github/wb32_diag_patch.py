@@ -43,6 +43,7 @@ ROOT = sys.argv[1] if len(sys.argv) > 1 else 'mlinux32'
 MAIN = os.path.join(ROOT, 'init', 'main.c')
 CPUIDLE = os.path.join(ROOT, 'drivers', 'cpuidle', 'cpuidle.c')
 GENETLINK = os.path.join(ROOT, 'net', 'netlink', 'genetlink.c')
+DD = os.path.join(ROOT, 'drivers', 'base', 'dd.c')
 MARK = 'WB32_DIAG: blackbox probes active'
 
 # Diagnostic switch: make genl_init() a no-op right after its entry probe.
@@ -53,6 +54,14 @@ MARK = 'WB32_DIAG: blackbox probes active'
 # downstream users such as netdev_genl_init() hang in genl_register_family().
 # Keep False so genl initialises normally.
 SKIP_GENL_INIT = False
+
+# Diagnostic switch: make deferred_probe_initcall() a no-op right after its
+# entry probe.  It is the last initcall (late_initcall, level 7) and is where
+# EPROBE_DEFER devices such as eMMC 7824900.mmc (-517) get retried.  The boot
+# reached level 7 / seq 527 and then looped, so skipping it here tests whether
+# this deferred-probe retry work is the direct cause of the reboot loop.
+# Set False to restore normal behaviour.
+SKIP_DEFERRED_PROBE_INITCALL = True
 
 
 def fail(msg):
@@ -356,6 +365,78 @@ def patch_genetlink(s):
     return s, True
 
 
+# ---- part 6: bracket deferred_probe_initcall() (late_initcall, level 7).
+#             All insertion anchors are applied INSIDE the function body so
+#             the 13 `return 0;` / 6 `driver_deferred_probe_trigger();`
+#             occurrences elsewhere in dd.c cannot confuse placement. ----
+DEFERRED_MARKS = [
+    '0xd1000001U',  # entry
+    '0xd1000002U',  # after driver_deferred_probe_enable = true
+    '0xd1000003U',  # after 1st driver_deferred_probe_trigger
+    '0xd1000004U',  # after 1st flush_work
+    '0xd1000005U',  # after initcalls_done = true
+    '0xd1000006U',  # after 2nd driver_deferred_probe_trigger
+    '0xd1000007U',  # after 2nd flush_work
+    '0xd1000008U',  # normal return
+]
+
+
+def _deferred_mark(i):
+    return '\twb32_deferred_mark(0x9f0002%02xUL, %s);' % (i * 4, DEFERRED_MARKS[i])
+
+
+def patch_deferred_probe(s):
+    marker = 'WB32 deferred probe probes (injected)'
+    if marker in s:
+        return s, False
+    decl = ('/* ' + marker + ' */\n'
+            'extern void wb32_diag_writel(unsigned long phys, unsigned int val);\n'
+            'static inline void wb32_deferred_mark(unsigned long off, unsigned int val)\n'
+            '{\n\twb32_diag_writel(off, val);\n}\n')
+    idx = s.find('#include')
+    if idx < 0:
+        fail('dd.c: no #include anchor')
+    s = s[:idx] + decl + '\n' + s[idx:]
+
+    m = re.search(r'(static int deferred_probe_initcall\(void\)\s*\n\{\n)(.*?)'
+                  r'(\n\treturn 0;\n\})', s, re.S)
+    if not m:
+        fail('dd.c: deferred_probe_initcall anchor not found')
+    head, body, tail = m.group(1), m.group(2), m.group(3)
+
+    # no-op AFTER the entry probe so 0x9f000200 still records that we got here.
+    if SKIP_DEFERRED_PROBE_INITCALL:
+        head += _deferred_mark(0) + '\n'
+        head += ('\tprintk(KERN_ERR "WB32_DIAG: deferred_probe_initcall '
+                 'SKIPPED (no-op)\\n");\n'
+                 '\treturn 0;\n')
+    else:
+        head += _deferred_mark(0) + '\n'
+
+    steps = [
+        ('\tdriver_deferred_probe_enable = true;', 1),
+        ('\tdriver_deferred_probe_trigger();', 2),
+        ('\tflush_work(&deferred_probe_work);', 3),
+        ('\tinitcalls_done = true;', 4),
+        ('\tdriver_deferred_probe_trigger();', 5),
+        ('\tflush_work(&deferred_probe_work);', 6),
+    ]
+    # Advance a cursor after each insertion: the same anchor appears twice
+    # inside this function, and a plain replace() would hit the one we just
+    # injected again instead of the real second occurrence.
+    pos = 0
+    for needle, i in steps:
+        k = body.find(needle, pos)
+        if k < 0:
+            fail('dd.c: deferred body anchor not found: %r' % needle)
+        ins = '\n' + _deferred_mark(i)
+        body = body[:k + len(needle)] + ins + body[k + len(needle):]
+        pos = k + len(needle) + len(ins)
+
+    tail = '\n' + _deferred_mark(7) + tail
+    return s[:m.start()] + head + body + tail + s[m.end():], True
+
+
 def main():
     s = open(MAIN).read()
     s = patch_main(s)
@@ -389,6 +470,18 @@ def main():
             print('[wb32_diag] cpuidle.c: marker skipped (anchor not found or already present)')
     else:
         print('[wb32_diag] cpuidle.c not found, skipped')
+
+    if os.path.exists(DD):
+        d = open(DD).read()
+        d2, did = patch_deferred_probe(d)
+        if did:
+            open(DD, 'w').write(d2)
+            print('[wb32_diag] dd.c: deferred_probe_initcall probes injected'
+                  + (' + NO-OP' if SKIP_DEFERRED_PROBE_INITCALL else ''))
+        else:
+            print('[wb32_diag] dd.c: already present, skipped')
+    else:
+        print('[wb32_diag] dd.c not found, skipped')
 
     print('[wb32_diag] DDR map after warm reset (fastboot oem debug readl):')
     for a, name in [
