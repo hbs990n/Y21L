@@ -48,11 +48,83 @@ PROBE_CODE = r'''
 #include <linux/delay.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
+#include <linux/sched.h>         /* WB32: task list walk */
+#include <linux/cred.h>          /* WB32: task->cred */
+#include <linux/rcupdate.h>      /* WB32: rcu_read_lock */
 
 #define WB_KLOG_DEV      "/dev/mmcblk0p30"   /* GPT "reserved", 10MB, unused */
 #define WB_KLOG_MAGIC    0x4c4b4257U          /* "WBKL" little-endian */
 #define WB_KLOG_BUFSZ    (48 * 1024)          /* payload kept well under 64KB */
 #define WB_KLOG_RAMMARK  0x9f000180UL
+
+/* WB32: userland milestone probes in spare DDR blackbox slots 0x220..0x240.
+ * Values are magic 0xeX000000 | state.  Written from the klog kthread (runs
+ * long after free_initmem, helpers here are NOT __init).  These let us tell
+ * how far Android userspace got without relying on the framebuffer or eMMC:
+ *   0x220 = klog thread alive/round (0xe10000NN)
+ *   0x224 = /init exec seen?       (0xe2000001) - task comm "init"
+ *   0x228 = adbd exec seen?        (0xe2000002) - task comm "adbd"
+ *   0x22c = vold exec seen?        (0xe2000003) - task comm "vold"
+ *   0x230 = zygote exec seen?      (0xe2000004) - task comm "zygote*"
+ *   0x234 = servicemanager seen?   (0xe2000005) - task comm "servicemana*"
+ *   0x238 = /dev/mmcblk0 present?  (0xe3000001) - eMMC block dev appeared
+ *   0x23c = total task count       (0xe40000NN, low 12 bits)
+ */
+#define WB32_SLOT_ROUND  0x9f000220UL
+#define WB32_SLOT_INIT   0x9f000224UL
+#define WB32_SLOT_ADBD   0x9f000228UL
+#define WB32_SLOT_VOLD   0x9f00022cUL
+#define WB32_SLOT_ZYGOTE 0x9f000230UL
+#define WB32_SLOT_SVC    0x9f000234UL
+#define WB32_SLOT_MMC    0x9f000238UL
+#define WB32_SLOT_TASKS  0x9f00023cUL
+
+/* Scan the task list for a comm prefix (userspace process name).  Prefix
+ * match handles Android names like "zygote64", "servicemanager".  Called
+ * from process context with rcu_read_lock held by caller. */
+static int wb32_task_seen(const char *prefix)
+{
+	struct task_struct *p;
+	int n = strlen(prefix);
+	for_each_process(p) {
+		if (!strncmp(p->comm, prefix, n))
+			return 1;
+	}
+	return 0;
+}
+
+static void wb32_scan_userspace(unsigned int round)
+{
+	struct task_struct *p;
+	unsigned int ntasks = 0;
+
+	rcu_read_lock();
+	for_each_process(p)
+		ntasks++;
+	if (wb32_task_seen("init"))
+		*(volatile u32 *)__va(WB32_SLOT_INIT) = 0xe2000001U;
+	if (wb32_task_seen("adbd"))
+		*(volatile u32 *)__va(WB32_SLOT_ADBD) = 0xe2000002U;
+	if (wb32_task_seen("vold"))
+		*(volatile u32 *)__va(WB32_SLOT_VOLD) = 0xe2000003U;
+	if (wb32_task_seen("zygote"))
+		*(volatile u32 *)__va(WB32_SLOT_ZYGOTE) = 0xe2000004U;
+	if (wb32_task_seen("servicemana"))
+		*(volatile u32 *)__va(WB32_SLOT_SVC) = 0xe2000005U;
+	rcu_read_unlock();
+
+	*(volatile u32 *)__va(WB32_SLOT_TASKS) = 0xe4000000U | (ntasks & 0xfff);
+	*(volatile u32 *)__va(WB32_SLOT_ROUND) = 0xe1000000U | (round & 0xff);
+
+	/* Probe eMMC block device without holding any lock. */
+	{
+		struct file *f = filp_open("/dev/mmcblk0", O_RDONLY, 0);
+		if (!IS_ERR(f)) {
+			*(volatile u32 *)__va(WB32_SLOT_MMC) = 0xe3000001U;
+			filp_close(f, NULL);
+		}
+	}
+}
 
 struct wb_klog_hdr {
 	u32 magic;
@@ -84,6 +156,9 @@ static int wb32_klog_thread(void *arg)
 	schedule_timeout(HZ * 4);
 
 	while (!kthread_should_stop()) {
+		/* WB32: scan userspace milestones every round (cheap). */
+		wb32_scan_userspace(seq);
+
 		/* Snapshot the youngest dmesg records. */
 		kmsg_dump_rewind(&iter);
 		if (kmsg_dump_get_buffer(&iter, false,
