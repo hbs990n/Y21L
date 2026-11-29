@@ -111,8 +111,8 @@ static void wb32_ic_enter(int level, unsigned long fn_addr)
 	wb32_ic_last = wb32_ic_seq;
 	/* 只给 late_initcall(level 7) 打 enter/out，约 50 行，足够定位挂死点，
 	 * 又不会把 console 环形缓冲挤爆。 */
-	if (level == 7)
-		pr_err("WB32L7 in  %u %pS\\n", wb32_ic_seq, (void *)fn_addr);
+	if (0 && level == 7)   /* 先关掉，验证 printk 是否就是卡住的原因 */
+		pr_err("WB32L7 in  %u %%pS\\n", wb32_ic_seq, (void *)fn_addr);
 	/* NOTE: 原来每个 initcall 都 pr_err 一行，约 700 行 = 45KB，直接把
 	 * ramoops console 环形缓冲（约 47KB）填满，导致 3.8s 之后的内核日志
 	 * 和用户态 /init 的 WB32INIT 输出全部被挤掉，看不到现场。
@@ -124,7 +124,7 @@ static void wb32_ic_enter(int level, unsigned long fn_addr)
 static void wb32_ic_exit(int level)
 {
 	wb32_ddr_write(0x9f00016cUL, 0xdd000000U | (unsigned int)level);
-	if (level == 7)
+	if (0 && level == 7)
 		pr_err("WB32L7 out %u ok\\n", wb32_ic_last);
 }
 /* ---- end WB32 DDR black-box helpers ---- */
