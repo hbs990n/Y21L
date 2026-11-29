@@ -207,7 +207,7 @@ jobs:
           # 同时把日志量压到最低（loglevel=3 且不开 ignore_loglevel），
           # 因为 ramoops console 记录区一旦写满，后面所有 printk 都再也看不到。
           # 定位完全靠 DDR 槽位 0x160/0x164/0x168 + System.map。
-          CM="loglevel=3 panic=0 panic_print=0xff lk2nd.pass-ramoops"
+          CM="loglevel=3 panic=0 panic_print=0xff lk2nd.pass-ramoops lk2nd.pass-simplefb=autorefresh mdss_mdp.panel=1:dsi:0:qcom,mdss_dsi_nt35510s_fwvga_cmd_tm:1:none clk_ignore_unused pd_ignore_unused"
           python3 .github/mkboot32.py --kernel zImage --ramdisk initramfs-crash.cpio.gz \
             --dtb vivo-y21l-32.dtb --append-dtb --cmdline "$CM" --out boot-ml32-crash.img
           md5sum *.img
