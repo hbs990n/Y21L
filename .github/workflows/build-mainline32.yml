@@ -114,9 +114,6 @@ jobs:
                          --disable CONFIG_DRM_SIMPLEDRM \
                          --enable CONFIG_FB \
                          --disable CONFIG_FB_SIMPLE \
-                         --enable CONFIG_FB_SYS_FILLRECT \
-                         --enable CONFIG_FB_SYS_COPYAREA \
-                         --enable CONFIG_FB_SYS_IMAGEBLIT \
                          --enable CONFIG_FONTS \
                          --enable CONFIG_FONT_8x16 \
                          --enable CONFIG_FRAMEBUFFER_CONSOLE \
@@ -141,7 +138,7 @@ jobs:
           echo "===== 关键 config 检查 ====="
           for k in CONFIG_BINFMT_ELF CONFIG_BINFMT_SCRIPT CONFIG_DRM_MSM \
                    CONFIG_DRM_SIMPLEDRM CONFIG_FB_SIMPLE \
-                   CONFIG_FB CONFIG_FB_SYS_IMAGEBLIT CONFIG_FONT_8x16 \
+                   CONFIG_FB CONFIG_FONTS CONFIG_FONT_8x16 \
                    CONFIG_FRAMEBUFFER_CONSOLE CONFIG_DUMMY_CONSOLE CONFIG_VT \
                    CONFIG_PSTORE CONFIG_PSTORE_RAM CONFIG_PSTORE_CONSOLE \
                    CONFIG_MMC_SDHCI_MSM CONFIG_MMC_BLOCK CONFIG_QCOM_TSENS \
