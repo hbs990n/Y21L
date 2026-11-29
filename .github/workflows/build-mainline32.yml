@@ -94,13 +94,11 @@ jobs:
                          --enable CONFIG_VT \
                          --enable CONFIG_VT_CONSOLE \
                          --enable CONFIG_DUMMY_CONSOLE \
-                         --enable CONFIG_DRM \
-                         --enable CONFIG_DRM_FBDEV_EMULATION \
-                         --enable CONFIG_DRM_SIMPLEDRM \
-                         --enable CONFIG_FB \
-                         --enable CONFIG_FB_SIMPLE \
-                         --enable CONFIG_FRAMEBUFFER_CONSOLE \
-                         --enable CONFIG_FRAMEBUFFER_CONSOLE_DETECT_PRIMARY \
+                         --disable CONFIG_DRM_FBDEV_EMULATION \
+                         --disable CONFIG_DRM_SIMPLEDRM \
+                         --disable CONFIG_FB \
+                         --disable CONFIG_FB_SIMPLE \
+                         --disable CONFIG_FRAMEBUFFER_CONSOLE \
                          --enable CONFIG_INPUT_EVDEV \
                          --enable CONFIG_PSTORE \
                          --enable CONFIG_PSTORE_RAM \
@@ -178,7 +176,9 @@ jobs:
           set -e
           cp mlinux32/arch/arm/boot/zImage ./zImage
           cp mlinux32/arch/arm/boot/dts/qcom/qcom-msm8916-vivo-y21l.dtb ./vivo-y21l-32.dtb
-          CM="console=tty0 loglevel=8 ignore_loglevel keep_bootcon fbcon=map:0 panic=0 panic_print=0xff lk2nd.pass-simplefb=autorefresh,xrgb8888 lk2nd.pass-ramoops"
+          # 调试内核不要任何帧缓冲控制台：simplefb 只有 1200KB(480x640x4)，
+          # fbcon 每行重绘要 ~8.7ms，且可能越界写相邻内存。日志只走 pstore/ramoops。
+          CM="loglevel=8 ignore_loglevel panic=0 panic_print=0xff lk2nd.pass-ramoops"
           python3 .github/mkboot32.py --kernel zImage --ramdisk initramfs-crash.cpio.gz \
             --dtb vivo-y21l-32.dtb --append-dtb --cmdline "$CM" --out boot-ml32-crash.img
           md5sum *.img
