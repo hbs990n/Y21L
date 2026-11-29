@@ -146,9 +146,17 @@ def patch_main(s):
             fail('do_one_initcall(...) anchor not found')
         ind = m.group(1)
         arg = m.group(2).strip()
-        repl = ('\n%swb32_ic_enter(level, (unsigned long)(%s));'
+        # IMPORTANT: the original statement is the single body of a `for`
+        # loop with NO braces.  Without explicit braces only the first of
+        # the three injected calls stays inside the loop; do_one_initcall()
+        # would run once with an out-of-range `fn` after the loop, hanging
+        # the kernel while probes keep claiming the last initcall is "CUR".
+        # Emit a brace-delimited block so all three calls are the loop body.
+        close_ind = ind[:-1] if len(ind) > 0 else ''
+        repl = (' {\n%swb32_ic_enter(level, (unsigned long)(%s));'
                 '\n%sdo_one_initcall(%s);'
-                '\n%swb32_ic_exit(level);' % (ind, arg, ind, arg, ind))
+                '\n%swb32_ic_exit(level);'
+                '\n%s}' % (ind, arg, ind, arg, ind, close_ind))
         s = s[:m.start()] + repl + s[m.end():]
 
     # 1d) one-time announcement so we can confirm the patch is live in dmesg.
