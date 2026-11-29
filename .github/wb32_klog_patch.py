@@ -332,8 +332,9 @@ static int wb32_klog_thread(void *arg)
 				csum += (unsigned char)buf[sizeof(*hdr) + i];
 			hdr->csum = csum;
 
-			/* eMMC 只每 20 轮试一次：失败会 pr_err，太勤会把 dmesg 刷满 */
-			if ((seq % 20) == 1) {
+			/* eMMC 只在 60 轮之后每 20 轮试一次：
+			 * 之前 seq==1 就试，疑似卡在 filp_open 上让线程只写了一轮。 */
+			if (seq > 60 && (seq % 20) == 0) {
 			filp = filp_open(WB_KLOG_DEV, O_WRONLY, 0);
 			if (!IS_ERR(filp)) {
 				pos = 0;
