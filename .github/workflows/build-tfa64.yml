@@ -10,6 +10,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout（只为拿 .github 下的脚本）
+        uses: actions/checkout@v4
+
       - name: 安装编译依赖
         run: |
           sudo apt-get update
