@@ -60,11 +60,17 @@ jobs:
           git -C mlinux64 log -1 --oneline
           echo "本地克隆完成：$(du -sh mlinux64 | cut -f1)"
 
-      - name: 注入 ARM64 早期探针（DDR 0x9f000100，判断死在哪一段）
+      - name: 注入 ARM64 早期细粒度探针 v2（stext→start_kernel 十点打点）
         run: |
-          python3 .github/earlyprobe.py mlinux64
-          grep -n "WB_MARK0\|mov.*x9.*0x9f00" mlinux64/arch/arm64/kernel/head.S | head
+          python3 .github/earlyprobe64_v2.py mlinux64
+          echo "===== 探针锚点校验 ====="
+          grep -n "WB_MARK0\|WB64P" mlinux64/arch/arm64/kernel/head.S
           grep -n "et_probe" mlinux64/init/main.c | head
+          # 硬校验：必须 10 个 WB64P 标记 + 1 个 MARK0，少一个就 fail
+          N=$(grep -c "WB64P" mlinux64/arch/arm64/kernel/head.S)
+          [ "$N" -eq 10 ] || { echo "FATAL: WB64P marks = $N, expect 10"; exit 1; }
+          grep -q "WB_MARK0" mlinux64/arch/arm64/kernel/head.S || { echo "FATAL: MARK0 missing"; exit 1; }
+          echo "probe injection OK: 10 + MARK0"
 
       - name: 配置（console + g_serial gadget + pstore + mmc + fb）
         run: |
