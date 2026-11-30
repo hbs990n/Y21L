@@ -45,7 +45,7 @@ jobs:
           set -e
           cd ${{ github.workspace }}
           python3 .github/qhypstub_hvc_probe_v6_patch.py qhypstub
-          grep -c 'WB_HVC_PROBE_PATCHED' qhypstub/qhypstub.s
+          grep -c 'WB_HVC_PROBE_V6_PATCHED' qhypstub/qhypstub.s
           echo "== 确认 msr 数量未变（应为 16）:"
           grep -c '\bmsr\b' qhypstub/qhypstub.s
 
