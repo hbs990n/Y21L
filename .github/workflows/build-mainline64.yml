@@ -60,9 +60,9 @@ jobs:
           git -C mlinux64 log -1 --oneline
           echo "本地克隆完成：$(du -sh mlinux64 | cut -f1)"
 
-      - name: 注入 ARM64 早期探针 v9（v8 全部 + 关 APSS watchdog + initcall CNTPCT 时间戳）
+      - name: 注入 ARM64 早期探针 v10（v9 全部 + oops 现场 FAR/PC/LR/时间戳按16位切片）
         run: |
-          python3 .github/earlyprobe64_v9.py mlinux64
+          python3 .github/earlyprobe64_v10.py mlinux64
           echo "===== 探针锚点校验 ====="
           grep -n "WB_MARK0\|WB64P\|WB64_WDT" mlinux64/arch/arm64/kernel/head.S
           grep -n "et_probe\|cntpct_el0" mlinux64/init/main.c | head
@@ -76,8 +76,11 @@ jobs:
           [ "$M" -eq 14 ] || { echo "FATAL: C probes = $M, expect 14"; exit 1; }
           grep -q "cntpct_el0" mlinux64/init/main.c || { echo "FATAL: CNTPCT timestamp missing"; exit 1; }
           grep -q WB64_PANIC mlinux64/kernel/panic.c || { echo "FATAL: panic hook missing"; exit 1; }
+          grep -q "0x9f0001e4\|wb64_pcnt" mlinux64/kernel/panic.c || { echo "FATAL: panic timestamp missing"; exit 1; }
           grep -q WB64_DIE mlinux64/arch/arm64/kernel/traps.c || { echo "FATAL: die hook missing"; exit 1; }
-          echo "probe injection OK: 12 WB64P + MARK0 + WB64_WDT + 14 C + timestamp + panic + die hook"
+          grep -q "far_el1" mlinux64/arch/arm64/kernel/traps.c || { echo "FATAL: FAR hook missing"; exit 1; }
+          grep -q "0x9f0001c4\|0x9f0001d0" mlinux64/arch/arm64/kernel/traps.c || { echo "FATAL: FR/LR slots missing"; exit 1; }
+          echo "probe injection OK: 12 WB64P + MARK0 + WB64_WDT + 14 C + timestamp + panic/ts + die/FAR/LR hook"
 
       - name: 配置（console + g_serial gadget + pstore + mmc + fb）
         run: |
