@@ -60,9 +60,9 @@ jobs:
           git -C mlinux64 log -1 --oneline
           echo "本地克隆完成：$(du -sh mlinux64 | cut -f1)"
 
-      - name: 注入 ARM64 早期探针 v7（v6 全部 + hook vpanic 把 panic 文本 dump 到 DDR 0x9f0001c0）
+      - name: 注入 ARM64 早期探针 v8（v7 全部 + hook vpanic 入口 PANP + die/oops 现场 WB64_DIE）
         run: |
-          python3 .github/earlyprobe64_v7.py mlinux64
+          python3 .github/earlyprobe64_v8.py mlinux64
           echo "===== 探针锚点校验 ====="
           grep -n "WB_MARK0\|WB64P" mlinux64/arch/arm64/kernel/head.S
           grep -n "et_probe" mlinux64/init/main.c | head
@@ -73,7 +73,8 @@ jobs:
           M=$(grep -c "et_probe(0x" mlinux64/init/main.c)
           [ "$M" -eq 14 ] || { echo "FATAL: C probes = $M, expect 14"; exit 1; }
           grep -q WB64_PANIC mlinux64/kernel/panic.c || { echo "FATAL: panic hook missing"; exit 1; }
-          echo "probe injection OK: 12 WB64P + MARK0 + 14 C + panic hook"
+          grep -q WB64_DIE mlinux64/arch/arm64/kernel/traps.c || { echo "FATAL: die hook missing"; exit 1; }
+          echo "probe injection OK: 12 WB64P + MARK0 + 14 C + panic + die hook"
 
       - name: 配置（console + g_serial gadget + pstore + mmc + fb）
         run: |
