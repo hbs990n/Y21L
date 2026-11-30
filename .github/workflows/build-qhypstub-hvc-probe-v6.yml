@@ -1,0 +1,81 @@
+name: build-qhypstub-hvc-probe-v6
+
+# qhypstub HVC 路径探针 v6：修正 v5 标记覆盖漏洞（开机路径不再写标记）。
+# 保留开机标记 5001/5002，新增 3 处 HVC 路径标记（全部 stage-2 开启前）：
+#   5003 el1_aarch32_sync 入口 / 5004 hvc32 入口(存 w0 到 0x134) /
+#   5005 smc_switch 的 stage-2 设置之前。
+# 目的：确认 LK 跳内核时发的是 HVC 还是 SMC。
+# 与其余 qhypstub 工作流完全独立，产物用新名字。
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout（拿探针补丁脚本）
+        uses: actions/checkout@v4
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            build-essential git python3 python3-pip
+          aarch64-linux-gnu-as --version | head -1
+          python3 -m pip install --quiet cryptography
+
+      - name: 浅克隆 qhypstub + qtestsign
+        id: src
+        run: |
+          set -e
+          rm -rf qhypstub
+          git clone --depth 1 https://github.com/msm8916-mainline/qhypstub.git qhypstub
+          cd qhypstub
+          echo "qhypstub_commit=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+          echo "== qhypstub HEAD: $(git rev-parse --short HEAD) $(git log -1 --format=%s)"
+          git clone --depth 1 https://github.com/msm8916-mainline/qtestsign.git qtestsign
+          cd qtestsign
+          python3 -m pip install --quiet .
+          echo "qtestsign_commit=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+
+      - name: 打 HVC 路径探针补丁
+        run: |
+          set -e
+          cd ${{ github.workspace }}
+          python3 .github/qhypstub_hvc_probe_v6_patch.py qhypstub
+          grep -c 'WB_HVC_PROBE_PATCHED' qhypstub/qhypstub.s
+          echo "== 确认 msr 数量未变（应为 16）:"
+          grep -c '\bmsr\b' qhypstub/qhypstub.s
+
+      - name: 编译 HVC 探针版 qhypstub
+        run: |
+          set -o pipefail
+          cd qhypstub
+          make CROSS_COMPILE=aarch64-linux-gnu- 2>&1 | tee build.log
+          echo "== 产物:"
+          ls -l qhypstub.bin qhypstub.elf qhypstub-test-signed.mbn
+          cd ..
+          cp qhypstub/qhypstub.bin              ./qhypstub-hvcprobe-v6.bin
+          cp qhypstub/qhypstub.elf              ./qhypstub-hvcprobe-v6.elf
+          cp qhypstub/qhypstub-test-signed.mbn  ./qhypstub-hvcprobe-v6-test-signed.mbn
+          ls -l qhypstub-hvcprobe-v6.bin qhypstub-hvcprobe-v6.elf qhypstub-hvcprobe-v6-test-signed.mbn
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: qhypstub-hvcprobe-v6-build
+          path: |
+            qhypstub-hvcprobe-v6.bin
+            qhypstub-hvcprobe-v6.elf
+            qhypstub-hvcprobe-v6-test-signed.mbn
+            qhypstub/build.log
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 摘要
+        run: |
+          echo "### qhypstub HVC 路径探针版编译结果" >> $GITHUB_STEP_SUMMARY
+          echo "- qhypstub: \`${{ steps.src.outputs.qhypstub_commit }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- mbn: $(stat -c%s qhypstub-hvcprobe-v6-test-signed.mbn) 字节" >> $GITHUB_STEP_SUMMARY
