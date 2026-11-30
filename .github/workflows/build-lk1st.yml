@@ -65,6 +65,12 @@ jobs:
           grep -n "WB_LOGDUMP" lk2nd/app/aboot/aboot.c | head -5
           grep -n -B2 -A1 "wb_logdump_flush();" lk2nd/app/aboot/aboot.c | head -8
 
+      - name: 打补丁（64 位交接诊断 WB64DIAG）
+        run: |
+          python3 .github/lk64diag_patch.py lk2nd
+          grep -n "WB64DIAG" lk2nd/app/aboot/aboot.c | head -10
+          grep -n "WB64DIAG" lk2nd/platform/msm_shared/scm.c | head -10
+
       - name: 打补丁（fastboot 终端控制命令）
         run: |
           python3 .github/lk_fastbootctl_patch.py lk2nd
@@ -105,6 +111,8 @@ jobs:
             lk1st-pd1419.bin
             lk1st-pd1419.elf
             lk2nd/build-lk1st.log
+            lk2nd/app/aboot/aboot.c
+            lk2nd/platform/msm_shared/scm.c
           if-no-files-found: error
           retention-days: 30
 
