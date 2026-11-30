@@ -46,6 +46,38 @@ def mark_store(state, extra=None):
     return "\n".join(lines) + "\n"
 
 
+def ring_log():
+    """每次 smc32 入口记录：SMC 计数器、最近命令、HCR_EL2、VBAR_EL2。
+
+    布局：
+      0x9f000124  HCR_EL2 低 32 位（检查 TSC bit19 是否还在）
+      0x9f000128  VBAR_EL2 低 32 位（检查向量表是否还在）
+      0x9f00012c  SMC 调用计数
+      0x9f000130..14c  最近 8 次 SMC 命令字（环形）
+    """
+    return (
+        "\t/* WB_STUB_DIAG: SMC ring log + EL2 state */\n"
+        "\tmovz\tx9, #0x012c\n"
+        "\tmovk\tx9, #0x9f00, lsl #16\n"
+        "\tldr\tw10, [x9]\n"
+        "\tand\tw11, w10, #7\n"
+        "\tlsl\tw11, w11, #2\n"
+        "\tadd\tw10, w10, #1\n"
+        "\tstr\tw10, [x9]\n"
+        "\tmovz\tx12, #0x0130\n"
+        "\tmovk\tx12, #0x9f00, lsl #16\n"
+        "\tadd\tx12, x12, x11\n"
+        "\tstr\tw0, [x12]\n"
+        "\tmovz\tx12, #0x0124\n"
+        "\tmovk\tx12, #0x9f00, lsl #16\n"
+        "\tmrs\tx10, hcr_el2\n"
+        "\tstr\tw10, [x12]\n"
+        "\tmrs\tx10, vbar_el2\n"
+        "\tadd\tx12, x12, #4\n"
+        "\tstr\tw10, [x12]\n"
+    )
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit("usage: tfalkstub_diag_patch.py <tfalkstub-dir>")
@@ -69,10 +101,10 @@ def main():
     assert old in src, "anchor 2 not found"
     src = src.replace(old, new, 1)
 
-    # 3. smc32 入口：记录 func（w0）
+    # 3. smc32 入口：记录 func（w0）+ SMC 环形日志
     old = "smc32:\n\t/* Increment address"
     new = ("smc32:\n" + mark_store(0x5742B002, (4, "w0", 32)) +
-           "\t/* Increment address")
+           ring_log() + "\t/* Increment address")
     assert old in src, "anchor 3 not found"
     src = src.replace(old, new, 1)
 
@@ -125,9 +157,17 @@ def main():
     assert old in src, "anchor 8 not found"
     src = src.replace(old, new, 1)
 
-    # 9. 非 SiP SMC 转发前
-    old = "\t/* Try forwarding to TZ */\n\tsmc\t0"
-    new = (mark_store(0x5742B008) + "\t/* Try forwarding to TZ */\n\tsmc\t0")
+    # 9. 非 SiP SMC 转发：转发后重新启用 SMC trap（TF-A 可能清掉 HCR_EL2.TSC）。
+    #    必须保存/恢复 x0（SMC 返回值），否则 PSCI 版本等信息会丢。
+    old = "\t/* Try forwarding to TZ */\n\tsmc\t0\n\teret"
+    new = (mark_store(0x5742B008) +
+           "\t/* Try forwarding to TZ */\n\tsmc\t0\n"
+           "\t/* WB_STUB_DIAG: re-enable SMC trap after EL3 return */\n"
+           "\tmov\tx9, x0\n"
+           "\tmov\tx10, HCR_EL2_TSC\n"
+           "\tmsr\thcr_el2, x10\n"
+           "\tmov\tx0, x9\n"
+           "\teret")
     assert old in src, "anchor 9 not found"
     src = src.replace(old, new, 1)
 
