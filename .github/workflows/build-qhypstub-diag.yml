@@ -1,0 +1,78 @@
+name: build-qhypstub-diag
+
+# qhypstub 纯内存诊断版：只在关键路径往 DDR 0x9f000130 写状态标记，
+# 不修改任何系统寄存器（区别于上次改 HCR_EL2 导致变砖的 tfalkstub v2）。
+# 与 build-qhypstub.yml 完全独立：仓库源码打补丁后编译，产物使用新名字。
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout（拿诊断补丁脚本）
+        uses: actions/checkout@v4
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            build-essential git python3 python3-pip
+          aarch64-linux-gnu-as --version | head -1
+          python3 -m pip install --quiet cryptography
+
+      - name: 浅克隆 qhypstub + qtestsign
+        id: src
+        run: |
+          set -e
+          rm -rf qhypstub
+          git clone --depth 1 https://github.com/msm8916-mainline/qhypstub.git qhypstub
+          cd qhypstub
+          echo "qhypstub_commit=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+          echo "== qhypstub HEAD: $(git rev-parse --short HEAD) $(git log -1 --format=%s)"
+          git clone --depth 1 https://github.com/msm8916-mainline/qtestsign.git qtestsign
+          cd qtestsign
+          python3 -m pip install --quiet .
+          echo "qtestsign_commit=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+
+      - name: 打纯内存诊断补丁
+        run: |
+          set -e
+          cd ${{ github.workspace }}
+          python3 .github/qhypstub_diag_patch.py qhypstub
+          grep -c 'WB_DIAG_PATCHED' qhypstub/qhypstub.s
+          echo "== 确认系统寄存器指令数未变（应为 16）:"
+          grep -c '\bmsr\b' qhypstub/qhypstub.s
+
+      - name: 编译诊断版 qhypstub
+        run: |
+          set -o pipefail
+          cd qhypstub
+          make CROSS_COMPILE=aarch64-linux-gnu- 2>&1 | tee build.log
+          echo "== 产物:"
+          ls -l qhypstub.bin qhypstub.elf qhypstub-test-signed.mbn
+          cd ..
+          cp qhypstub/qhypstub.bin          ./qhypstub-diag.bin
+          cp qhypstub/qhypstub.elf          ./qhypstub-diag.elf
+          cp qhypstub/qhypstub-test-signed.mbn ./qhypstub-diag-test-signed.mbn
+          ls -l qhypstub-diag.bin qhypstub-diag.elf qhypstub-diag-test-signed.mbn
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: qhypstub-diag-build
+          path: |
+            qhypstub-diag.bin
+            qhypstub-diag.elf
+            qhypstub-diag-test-signed.mbn
+            qhypstub/build.log
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 摘要
+        run: |
+          echo "### qhypstub 诊断版编译结果" >> $GITHUB_STEP_SUMMARY
+          echo "- qhypstub: \`${{ steps.src.outputs.qhypstub_commit }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- mbn: $(stat -c%s qhypstub-diag-test-signed.mbn) 字节" >> $GITHUB_STEP_SUMMARY
