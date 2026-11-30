@@ -33,7 +33,6 @@ jobs:
           cd qhypstub
           echo "qhypstub_commit=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
           echo "== qhypstub HEAD: $(git rev-parse --short HEAD) $(git log -1 --format=%s)"
-          cd ..
           git clone --depth 1 https://github.com/msm8916-mainline/qtestsign.git qtestsign
           cd qtestsign
           python3 -m pip install --quiet .
