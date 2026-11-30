@@ -29,6 +29,12 @@ jobs:
           echo "tfalkstub HEAD: $(git -C tfalkstub rev-parse --short HEAD)"
           echo "qtestsign HEAD: $(git -C qtestsign rev-parse --short HEAD)"
 
+      - name: 打 tfalkstub 交接诊断补丁
+        run: |
+          set -e
+          python3 .github/tfalkstub_diag_patch.py tfalkstub
+          grep -n "WB_STUB_DIAG_PATCHED\|0x5742b00\|0xb006" tfalkstub/tfalkstub.s | head -20
+
       - name: 编译 TF-A BL31（跳到 tfalkstub @ 0x86400000）
         run: |
           set -o pipefail
