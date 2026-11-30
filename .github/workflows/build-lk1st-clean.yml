@@ -1,0 +1,129 @@
+name: build-lk1st-clean
+
+# 干净的社区版 lk1st（vivo,pd1419 / Y23L），对标 zhangzqs 的 Y927 成功案例。
+# 与 build-lk1st.yml 完全独立：不打任何 WB 诊断/日志补丁，纯上游 lk2nd 23.1，
+# 产物使用新名字，绝不覆盖现有 lk1st-pd1419.*。
+# 签名按社区案例用 qtestsign.py aboot（测试签名，本机 secure boot 关闭）。
+#
+# 编译命令（来自上游 msm8916-vivo-cdp-1.dts 内 vivo-pd1419 节点注释）：
+#   make TOOLCHAIN_PREFIX=arm-none-eabi- lk1st-msm8916 \
+#     LK2ND_DISPLAY=nt35510s_fwvga_cmd \
+#     LK2ND_BUNDLE_DTB=msm8916-vivo-cdp-1.dtb \
+#     LK2ND_COMPATIBLE=vivo,pd1419
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'lk2nd git ref（默认 .github/lk2nd-version.txt，即 23.1）'
+        required: false
+        default: ''
+      panel:
+        description: '面板（Y23L 实测 nt35510s_fwvga_cmd；另一可选 orise8012a_fwvga_cmd）'
+        required: false
+        default: 'nt35510s_fwvga_cmd'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout（拿 lk2nd-version.txt）
+        uses: actions/checkout@v4
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-arm-none-eabi libnewlib-arm-none-eabi \
+            device-tree-compiler libfdt-dev \
+            build-essential git python3 python3-pip
+          arm-none-eabi-gcc --version | head -1
+          dtc --version
+          python3 -m pip install --quiet cryptography
+
+      - name: 浅克隆上游 lk2nd（干净源码，不打任何补丁）
+        id: src
+        run: |
+          set -e
+          REF="${{ github.event.inputs.ref }}"
+          if [ -z "$REF" ]; then REF="$(tr -d ' \r\n' < .github/lk2nd-version.txt)"; fi
+          echo "ref=$REF" >> $GITHUB_OUTPUT
+          rm -rf lk2nd
+          git clone --depth 1 --branch "$REF" https://github.com/msm8916-mainline/lk2nd.git lk2nd
+          cd lk2nd
+          echo "commit=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+          echo "== HEAD: $(git rev-parse --short HEAD) $(git log -1 --format=%s)"
+          echo "== 确认 pd1419 节点:"
+          grep -n -A3 'vivo-pd1419 {' lk2nd/device/dts/msm8916/msm8916-vivo-cdp-1.dts | head -6
+          echo "== 确认无任何 WB 诊断补丁:"
+          if grep -rq 'WB64DIAG\|WB_LOGDUMP\|WB_FASTBOOTCTL' app/aboot/aboot.c platform/msm_shared/scm.c; then
+            echo "ERROR: 源码含 WB 补丁，不是干净上游"; exit 1
+          fi
+          echo "OK: 干净上游源码"
+
+      - name: 克隆 qtestsign（社区案例用它签名 aboot）
+        run: |
+          set -e
+          rm -rf qtestsign
+          git clone --depth 1 https://github.com/msm8916-mainline/qtestsign.git qtestsign
+          echo "qtestsign HEAD: $(git -C qtestsign rev-parse --short HEAD)"
+
+      - name: 编译干净版 lk1st（vivo,pd1419）
+        run: |
+          set -o pipefail
+          cd lk2nd
+          PANEL="${{ github.event.inputs.panel }}"
+          [ -z "$PANEL" ] && PANEL=nt35510s_fwvga_cmd
+          VER="clean-lk1st-pd1419-$(date -u +%m%d%H%M)"
+          echo "== PANEL=$PANEL"
+          make -j"$(nproc)" \
+            TOOLCHAIN_PREFIX=arm-none-eabi- \
+            LK2ND_VERSION="$VER" \
+            LK2ND_DISPLAY="$PANEL" \
+            LK2ND_BUNDLE_DTB=msm8916-vivo-cdp-1.dtb \
+            LK2ND_COMPATIBLE=vivo,pd1419 \
+            lk1st-msm8916 2>&1 | tee build-lk1st-clean.log
+          echo "== 产物目录:"
+          ls -l build-lk1st-msm8916/
+          cd ..
+
+      - name: qtestsign 签名 + 重命名产物（新名字，不覆盖旧的）
+        run: |
+          set -e
+          cp lk2nd/build-lk1st-msm8916/emmc_appsboot.mbn lk1st-clean-pd1419-unsigned.mbn
+          python3 qtestsign/qtestsign.py aboot lk2nd/build-lk1st-msm8916/emmc_appsboot.mbn
+          # qtestsign 输出名：emmc_appsboot-test-signed.mbn（与源同目录）
+          SIGNED=$(find lk2nd/build-lk1st-msm8916 -name '*test-signed*.mbn' | head -1)
+          echo "signed=$SIGNED"
+          [ -n "$SIGNED" ] || { echo "qtestsign 未产出签名文件"; exit 1; }
+          cp "$SIGNED" lk1st-clean-pd1419.mbn
+          cp lk2nd/build-lk1st-msm8916/lk.bin lk1st-clean-pd1419.bin
+          cp lk2nd/build-lk1st-msm8916/lk_s.elf lk1st-clean-pd1419.elf
+          echo "== 产物:"
+          ls -l lk1st-clean-pd1419.mbn lk1st-clean-pd1419-unsigned.mbn \
+                lk1st-clean-pd1419.bin lk1st-clean-pd1419.elf
+          echo "== 魔数/大小校验:"
+          file lk1st-clean-pd1419.mbn
+          strings lk1st-clean-pd1419.bin | grep -iE 'vivo,pd1419|pd1419|nt35510' | head -10 || true
+
+      - name: 上传产物（独立 artifact 名）
+        uses: actions/upload-artifact@v4
+        with:
+          name: lk1st-clean-pd1419-build
+          path: |
+            lk1st-clean-pd1419.mbn
+            lk1st-clean-pd1419-unsigned.mbn
+            lk1st-clean-pd1419.bin
+            lk1st-clean-pd1419.elf
+            lk2nd/build-lk1st-clean.log
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 摘要
+        run: |
+          echo "### 干净版 lk1st (vivo,pd1419) 编译结果" >> $GITHUB_STEP_SUMMARY
+          echo "- ref: \`${{ steps.src.outputs.ref }}\` @ \`${{ steps.src.outputs.commit }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- 面板: \`${{ github.event.inputs.panel || 'nt35510s_fwvga_cmd' }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- 补丁: 无（纯上游）" >> $GITHUB_STEP_SUMMARY
+          echo "- 刷 aboot 用(签名): $(stat -c%s lk1st-clean-pd1419.mbn) 字节" >> $GITHUB_STEP_SUMMARY
+          echo "- 未签名: $(stat -c%s lk1st-clean-pd1419-unsigned.mbn) 字节" >> $GITHUB_STEP_SUMMARY
