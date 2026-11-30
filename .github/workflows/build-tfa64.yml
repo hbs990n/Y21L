@@ -1,0 +1,75 @@
+name: build-tfa64
+
+# 编译开源 TF-A BL31 (EL3) + tfalkstub (EL2 垫片)，用于替换 msm8916 的 tz/hyp。
+# 全程在 GitHub Actions 上浅克隆公开仓库；本地只走单文件 API 上传 + dispatch。
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            build-essential git python3 device-tree-compiler
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: 拉取源码
+        run: |
+          set -e
+          git clone --depth 1 --branch msm8916 https://github.com/msm8916-mainline/arm-trusted-firmware.git tfa
+          git clone --depth 1 https://github.com/msm8916-mainline/tfalkstub.git tfalkstub
+          git clone --depth 1 https://github.com/msm8916-mainline/qtestsign.git qtestsign
+          cp -r qtestsign tfalkstub/qtestsign
+          echo "tfa HEAD: $(git -C tfa rev-parse --short HEAD)"
+          echo "tfalkstub HEAD: $(git -C tfalkstub rev-parse --short HEAD)"
+          echo "qtestsign HEAD: $(git -C qtestsign rev-parse --short HEAD)"
+
+      - name: 编译 TF-A BL31（跳到 tfalkstub @ 0x86400000）
+        run: |
+          set -o pipefail
+          make -C tfa -j"$(nproc)" \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            PLAT=msm8916 \
+            PRELOADED_BL33_BASE=0x86400000 \
+            DEBUG=1 2>&1 | tee tfa-build.log
+          find tfa/build -name bl31.elf -ls
+
+      - name: 签名 BL31（qtestsign 只补 MBN 元数据，不做真实签名）
+        run: |
+          set -e
+          BL31=$(find tfa/build -name bl31.elf | head -1)
+          [ -n "$BL31" ] || { echo "bl31.elf not found"; exit 1; }
+          python3 qtestsign/qtestsign.py tz -o bl31-test-signed.mbn "$BL31"
+          ls -l bl31-test-signed.mbn
+          md5sum bl31-test-signed.mbn
+
+      - name: 编译 tfalkstub（自动 qtestsign 签名）
+        run: |
+          set -o pipefail
+          make -C tfalkstub -j"$(nproc)" CROSS_COMPILE=aarch64-linux-gnu- 2>&1 | tee tfalkstub-build.log
+          ls -l tfalkstub/tfalkstub.elf tfalkstub/tfalkstub.bin tfalkstub/tfalkstub-test-signed.mbn
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfa64-build
+          path: |
+            bl31-test-signed.mbn
+            tfalkstub/tfalkstub-test-signed.mbn
+            tfalkstub/tfalkstub.elf
+            tfalkstub/tfalkstub.bin
+            tfa-build.log
+            tfalkstub-build.log
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 摘要
+        run: |
+          echo "### TF-A BL31 + tfalkstub" >> $GITHUB_STEP_SUMMARY
+          echo "- bl31-test-signed.mbn: $(stat -c%s bl31-test-signed.mbn) bytes" >> $GITHUB_STEP_SUMMARY
+          echo "- tfalkstub-test-signed.mbn: $(stat -c%s tfalkstub/tfalkstub-test-signed.mbn) bytes" >> $GITHUB_STEP_SUMMARY
