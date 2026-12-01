@@ -90,6 +90,7 @@ jobs:
           #include <linux/proc_fs.h>
           #include <linux/seq_file.h>
           #include <linux/gpio/consumer.h>
+          #include <linux/pinctrl/consumer.h>
           #include <linux/regulator/consumer.h>
           #include <linux/sched.h>
 
@@ -135,6 +136,16 @@ jobs:
           	if (!IS_ERR(vio)) { ret = regulator_enable(vio);
           		seq_printf(m, "WB20 vio en=%d %d\n", ret, ret ? 0 : regulator_get_voltage(vio)); }
           	msleep(60);
+          	{
+          		struct pinctrl *pin = pinctrl_get(&tc->dev);
+          		if (!IS_ERR(pin)) {
+          			struct pinctrl_state *st = pinctrl_lookup_state(pin, "default");
+          			if (!IS_ERR(st)) { int pr = pinctrl_select_state(pin, st);
+          				seq_printf(m, "WB20 pinctrl sel=%d\n", pr); }
+          			else seq_printf(m, "WB20 pinctrl nostate=%ld\n", PTR_ERR(st));
+          			pinctrl_put(pin);
+          		} else seq_printf(m, "WB20 pinctrl get=%ld\n", PTR_ERR(pin));
+          	}
           	rst = gpiod_get_optional(&tc->dev, "reset", GPIOD_OUT_LOW);
           	seq_printf(m, "WB20 rst=%ld\n", IS_ERR(rst) ? PTR_ERR(rst) : (rst ? 1L : 0L));
           	if (!IS_ERR_OR_NULL(rst)) {
