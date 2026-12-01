@@ -84,9 +84,10 @@ jobs:
           #include <linux/module.h>
           #include <linux/init.h>
           #include <linux/i2c.h>
-          #include <linux/delay.h>
-          #include <linux/string.h>
           #include <linux/of.h>
+          #include <linux/err.h>
+          #include <linux/delay.h>
+          #include <linux/regulator/consumer.h>
 
           static void wb20_xfer(struct i2c_adapter *ad, u16 addr, const char *tag)
           {
@@ -101,32 +102,48 @@ jobs:
 
           static int __init wb20_init(void)
           {
-          	struct i2c_adapter *ad = NULL;
-          	int i;
-          	for (i = 0; i < 16; i++) {
-          		struct i2c_adapter *a = i2c_get_adapter(i);
-          		const char *fn;
-          		if (!a)
-          			continue;
-          		fn = a->dev.of_node ? of_node_full_name(a->dev.of_node) : "-";
-          		pr_err("WB20 adapter %d name=%s of=%s\n", i, a->name, fn);
-          		if (a->dev.of_node && strstr(fn, "78b9000")) {
-          			ad = a;
-          			break;
-          		}
-          		i2c_put_adapter(a);
-          	}
-          	if (!ad) {
-          		pr_err("WB20 no 78b9000 adapter found\n");
+          	struct device_node *np;
+          	struct i2c_client *tc;
+          	struct regulator *vdd, *vio;
+          	int i, ret;
+
+          	np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@20");
+          	if (!np) {
+          		pr_err("WB20 no touch node\n");
           		return 0;
           	}
-          	msleep(200);
+          	tc = of_find_i2c_device_by_node(np);
+          	if (!tc) {
+          		pr_err("WB20 no i2c client for node\n");
+          		of_node_put(np);
+          		return 0;
+          	}
+          	pr_err("WB20 node=%s addr=0x%02x irq=%d\n",
+          	       of_node_full_name(np), (unsigned int)tc->addr, tc->irq);
+
+          	vdd = regulator_get(&tc->dev, "vdd");
+          	pr_err("WB20 get vdd -> %ld\n", IS_ERR(vdd) ? PTR_ERR(vdd) : 0L);
+          	vio = regulator_get(&tc->dev, "vio");
+          	pr_err("WB20 get vio -> %ld\n", IS_ERR(vio) ? PTR_ERR(vio) : 0L);
+
+          	if (!IS_ERR(vdd)) {
+          		ret = regulator_enable(vdd);
+          		pr_err("WB20 enable vdd ret=%d %duV\n", ret,
+          		       ret ? -1 : regulator_get_voltage(vdd));
+          	}
+          	if (!IS_ERR(vio)) {
+          		ret = regulator_enable(vio);
+          		pr_err("WB20 enable vio ret=%d %duV\n", ret,
+          		       ret ? -1 : regulator_get_voltage(vio));
+          	}
+          	msleep(300);
+
           	for (i = 0; i < 3; i++) {
-          		wb20_xfer(ad, 0x20, "syna");
-          		wb20_xfer(ad, 0x14, "goodix");
+          		wb20_xfer(tc->adapter, 0x20, "syna");
+          		wb20_xfer(tc->adapter, 0x14, "goodix");
           		msleep(100);
           	}
-          	i2c_put_adapter(ad);
+          	of_node_put(np);
           	return 0;
           }
           late_initcall(wb20_init);
