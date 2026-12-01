@@ -258,6 +258,17 @@ jobs:
           		}
           		out("WBT alloff done\n");
           		of_node_put(np);
+          	} else if (!strcmp(cmd, "scanall")) {
+          		/* 扫描所有已注册 i2c 适配器全部地址，定位触摸真实总线 */
+          		int ai;
+          		for (ai = 0; ai < 12; ai++) {
+          			struct i2c_adapter *ad = i2c_get_adapter(ai);
+          			if (!ad) continue;
+          			out("AD%d %s\n", ai, ad->name);
+          			for (i = 1; i < 128; i++) { u8 vv = 0; if (raw_rd(ad, i, 0, &vv) >= 0) out("  ack %d-%02x\n", ai, i); }
+          			i2c_put_adapter(ad);
+          		}
+          		out("WBT scanall done\n");
           	} else {
           		out("WBT unknown '%s'\n", cmd);
           	}
