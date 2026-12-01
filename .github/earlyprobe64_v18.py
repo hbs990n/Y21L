@@ -593,7 +593,8 @@ else:
            '\t\tif (slab_is_available() && regs) {\n'
            '\t\t\tpr_alert("WB64_FAULT pc=%pS far=%pS esr=0x%lx\\n",\n'
            '\t\t\t\t (void *)regs->pc, (void *)far, esr);\n'
-           '\t\t\tdump_stack("WB64_ABORT_STACK");\n'
+           '\t\t\tpr_alert("WB64_ABORT_STACK:");\n'
+           '\t\t\tdump_stack();\n'
            '\t\t}\n'
            '\t}\n')
     fv = fv.replace(fa, inj, 1)
