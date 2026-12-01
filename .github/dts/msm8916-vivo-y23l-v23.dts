@@ -43,13 +43,14 @@
 	};
 };
 
-/* v23: 触控定性。
- * v22 结论：goodix@0x14 无芯片（kmsg ENXIO -6，且 DDR 裸读探针返回值不可靠）。
- * 原厂 e000 DTB 的 i2c@78b9000 (= blsp_i2c5) 上还有 synaptics RMI4 @0x20，
- * 102/148 个原厂 DTB 都带该节点，故 v23 改为只挂 synaptics@0x20，用主线 rmi4 驱动绑定：
- *   reset = TLMM_GPIO12(active low), irq = TLMM_GPIO13(edge falling),
- *   vdd(ana) = L16 1.8V, vio(i2c) = L6 1.8V（原厂 vdd_ana=0xfe=l16, vcc_i2c=0x6a=l6）。
- * 去掉了 goodix@14 节点：它与 synaptics 共用 GPIO12/13，保留会抢 GPIO 使 rmi4 拿不到复位/中断脚。
+/* v23b: 触控在线实验台。
+ * 原厂反编译定论（boot_extract/dts_dec）：Y23L 是 480x854 + MIPI CMD 面板，
+ *   对应 v1 家族 DTB（e000/e049/e082/e115...），其 i2c@78b9000 上触摸是
+ *   rmi_i2c@20 (synaptics,synaptics-ts) + goodix@14，电源 vdd_ana=l16、vcc_i2c=l6。
+ * 之前 v23 用 0x70 是错的（0x70 属于 1100x1756 的 Y21L 系列）。
+ * 本版目的：先不绑驱动，让 GPIO12 归 wbtool 控制，在串口里 pwr→rst→scan 试通总线。
+ *   compatible 故意用未绑定值 "vivo,tp-probe"，避免 rmi4 deferred probe 抢占 reset-gpios。
+ * 复位极性：原厂 synaptics,reset-gpio = <&tlmm 12 0>（flags 0 = active high）。
  */
 /* L16 供电：主线 dtsi 没有 pm8916_l16 label，仿照 Y21L 里 l17 的写法自定义 */
 &pm8916_rpm_regulators {
@@ -62,9 +63,9 @@
 &blsp_i2c5 {
 	status = "okay";
 
-	touchscreen@70 {
-		compatible = "syna,rmi4-i2c";
-		reg = <0x70>;
+	touchscreen@20 {
+		compatible = "vivo,tp-probe";
+		reg = <0x20>;
 		interrupt-parent = <&tlmm>;
 		interrupts = <13 IRQ_TYPE_EDGE_FALLING>;
 		reset-gpios = <&tlmm 12 GPIO_ACTIVE_HIGH>;
@@ -72,54 +73,8 @@
 		vdd-supply = <&pm8916_l16>;
 		vio-supply = <&pm8916_l6>;
 		dummy17-supply = <&pm8916_l17>;
-		rg1-supply = <&pm8916_l1>;
-		rg2-supply = <&pm8916_l2>;
-		rg3-supply = <&pm8916_l3>;
-		rg4-supply = <&pm8916_l4>;
-		rg5-supply = <&pm8916_l5>;
-		rg6-supply = <&pm8916_l6>;
-		rg7-supply = <&pm8916_l7>;
-		rg8-supply = <&pm8916_l8>;
-		rg9-supply = <&pm8916_l9>;
-		rg10-supply = <&pm8916_l10>;
-		rg11-supply = <&pm8916_l11>;
-		rg12-supply = <&pm8916_l12>;
-		rg13-supply = <&pm8916_l13>;
-		rg14-supply = <&pm8916_l14>;
-		rg15-supply = <&pm8916_l15>;
-		rg16-supply = <&pm8916_l16>;
-		rg17-supply = <&pm8916_l17>;
-		rg18-supply = <&pm8916_l18>;
-		syna,startup-delay-ms = <100>;
-		syna,reset-delay-ms = <50>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&ts_int_default &ts_reset_default>;
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		rmi4-f01@1 {
-			reg = <0x1>;
-			syna,nosleep-mode = <1>;
-		};
-
-		rmi4-f11@11 {
-			reg = <0x11>;
-			syna,sensor-type = <1>;
-			touchscreen-size-x = <480>;
-			touchscreen-size-y = <854>;
-		};
-
-		rmi4-f12@12 {
-			reg = <0x12>;
-			syna,sensor-type = <1>;
-			touchscreen-size-x = <480>;
-			touchscreen-size-y = <854>;
-		};
-
-		rmi4-f1a@1a {
-			reg = <0x1a>;
-			linux,keycodes = <KEY_BACK KEY_HOME KEY_MENU>;
-		};
 	};
 };
 
