@@ -1,0 +1,240 @@
+name: build-mainline64-v14
+
+# 64 位构建工作流 v14 = v13 全部 + initcall 逐条打日志(%pS) + 关掉 CONFIG_QCOM_IOMMU
+# 目的：内核 0.75s PS_HOLD 复位绕开 abort/panic/die，改用 printk 日志直接看复位前发生了什么。
+# 产物名独立 mainline64-v14-build，避免覆盖 v11 artifact。
+#
+# 64 位专用构建工作流（2026-11-30 新建）
+# 完全独立于 build-mainline32.yml：独立 ccache key、独立源码缓存 key、独立产物名。
+# 目的：把主线 wip/msm8916/7.0 的 ARM64 内核跑起来，并复用 32 位已验证的
+#   "USB gadget CDC ACM 串口 + freestanding shell" 调试通道。
+#
+# 关键约定（见项目根 AGENTS.md）：
+#   - 缓存"干净的原始内核树"，每个 run 用 git clone --local --shared 秒级克隆，
+#     保证 earlyprobe/init 等补丁每次都从原始树注入。
+#   - 缓存 key 与 32 位完全不同（mlinux64-src / ccache-mainline64），互不干扰。
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout（只为了拿 .github 下的脚本）
+        uses: actions/checkout@v4
+
+      - name: 安装编译依赖（64 位 ARM64 工具链）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev libncurses-dev \
+            gcc-aarch64-linux-gnu cpio device-tree-compiler busybox-static xz-utils git ccache
+
+      - name: 恢复 ccache 缓存（64 位独立 key）
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-mainline64-${{ github.run_id }}
+          restore-keys: |
+            ccache-mainline64-
+
+      - name: 恢复内核源码缓存（64 位独立 key，干净的原始树）
+        id: cache-src
+        uses: actions/cache@v4
+        with:
+          path: mlinux64-src-cache
+          key: mlinux64-src-wip-msm8916-7.0-v1
+
+      - name: 首次拉取内核源码到缓存目录（仅 cache miss 时执行）
+        if: steps.cache-src.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch wip/msm8916/7.0 \
+            https://github.com/msm8916-mainline/linux.git mlinux64-src-cache
+          git -C mlinux64-src-cache log -1 --oneline
+
+      - name: 从本地缓存克隆干净源码到工作目录（秒级）
+        run: |
+          if [ ! -d mlinux64-src-cache/.git ]; then
+            echo "缓存无效，回退远程 clone"
+            rm -rf mlinux64-src-cache
+            git clone --depth 1 --branch wip/msm8916/7.0 \
+              https://github.com/msm8916-mainline/linux.git mlinux64-src-cache
+          fi
+          rm -rf mlinux64
+          git clone --local --shared mlinux64-src-cache mlinux64
+          git -C mlinux64 log -1 --oneline
+          echo "本地克隆完成：$(du -sh mlinux64 | cut -f1)"
+
+      - name: 注入 ARM64 早期探针 v14（v13 全部 + initcall 逐条打日志）
+        run: |
+          python3 .github/earlyprobe64_v14.py mlinux64
+          echo "===== 探针锚点校验 ====="
+          grep -n "WB_MARK0\|WB64P\|WB64_WDT\|WB64_BOOTSEQ" mlinux64/arch/arm64/kernel/head.S
+          grep -n "et_probe\|cntpct_el0" mlinux64/init/main.c | head
+          # 硬校验：12 个 WB64P + 1 个 MARK0 + 1 个 WB64_WDT + 1 个 BOOTSEQ + 14 个 C 探针 + 时间戳
+          N=$(grep -c "WB64P" mlinux64/arch/arm64/kernel/head.S)
+          [ "$N" -eq 12 ] || { echo "FATAL: WB64P marks = $N, expect 12"; exit 1; }
+          grep -q "WB_MARK0" mlinux64/arch/arm64/kernel/head.S || { echo "FATAL: MARK0 missing"; exit 1; }
+          grep -q "WB64_WDT" mlinux64/arch/arm64/kernel/head.S || { echo "FATAL: WB64_WDT missing"; exit 1; }
+          grep -q "WB64_BOOTSEQ" mlinux64/arch/arm64/kernel/head.S || { echo "FATAL: BOOTSEQ missing"; exit 1; }
+          grep -q "0x250\|0x254\|0x258" mlinux64/arch/arm64/kernel/head.S || { echo "FATAL: WDT evidence slots missing"; exit 1; }
+          M=$(grep -c "et_probe(0x" mlinux64/init/main.c)
+          [ "$M" -eq 14 ] || { echo "FATAL: C probes = $M, expect 14"; exit 1; }
+          grep -q "cntpct_el0" mlinux64/init/main.c || { echo "FATAL: CNTPCT timestamp missing"; exit 1; }
+          grep -q WB64_PANIC mlinux64/kernel/panic.c || { echo "FATAL: panic hook missing"; exit 1; }
+          grep -q "0x9f0001e4\|wb64_pcnt" mlinux64/kernel/panic.c || { echo "FATAL: panic timestamp missing"; exit 1; }
+          grep -q WB64_DIE mlinux64/arch/arm64/kernel/traps.c || { echo "FATAL: die hook missing"; exit 1; }
+          grep -q "far_el1" mlinux64/arch/arm64/kernel/traps.c || { echo "FATAL: FAR hook missing"; exit 1; }
+          grep -q "0x9f0001c4\|0x9f0001d0" mlinux64/arch/arm64/kernel/traps.c || { echo "FATAL: FR/LR slots missing"; exit 1; }
+          grep -q WB64_ABORT mlinux64/arch/arm64/mm/fault.c || { echo "FATAL: abort hook missing"; exit 1; }
+          grep -q "do_mem_abort" mlinux64/arch/arm64/mm/fault.c || { echo "FATAL: do_mem_abort missing"; exit 1; }
+          grep -q "0x9f000308\|0x42414254" mlinux64/arch/arm64/mm/fault.c || { echo "FATAL: abort slots missing"; exit 1; }
+          grep -q WB64_KLOG mlinux64/kernel/printk/printk.c || { echo "FATAL: printk hook missing"; exit 1; }
+          grep -q "0x9f000600" mlinux64/kernel/printk/printk.c || { echo "FATAL: klog DDR ring missing"; exit 1; }
+          grep -q "slab_is_available" mlinux64/kernel/printk/printk.c || { echo "FATAL: klog slab guard missing"; exit 1; }
+          grep -q "0x9f000510" mlinux64/kernel/printk/printk.c || { echo "FATAL: KARM slot missing"; exit 1; }
+          grep -q WB64_KRST mlinux64/kernel/reboot.c || { echo "FATAL: kernel_restart hook missing"; exit 1; }
+          grep -q "0x9f000520" mlinux64/kernel/reboot.c || { echo "FATAL: KRST slot missing"; exit 1; }
+          grep -q WB64_KORB mlinux64/kernel/reboot.c || { echo "FATAL: orderly_reboot hook missing"; exit 1; }
+          grep -q WB64_KEMG mlinux64/kernel/reboot.c || { echo "FATAL: emergency_restart hook missing"; exit 1; }
+          grep -q WB64_KPWF mlinux64/kernel/reboot.c || { echo "FATAL: kernel_power_off hook missing"; exit 1; }
+          grep -q WB64_PSMP mlinux64/drivers/power/reset/msm-poweroff.c || { echo "FATAL: do_msm_poweroff hook missing"; exit 1; }
+          grep -q "0x9f000540" mlinux64/drivers/power/reset/msm-poweroff.c || { echo "FATAL: PSMP slot missing"; exit 1; }
+          grep -q "0x9f0001f0" mlinux64/init/main.c || { echo "FATAL: freshness ts missing"; exit 1; }
+          grep -q "WBIC" mlinux64/init/main.c || { echo "FATAL: initcall trace missing"; exit 1; }
+          echo "probe injection OK: v13 = v12 + slab guard(KARM 0x510) + restart hooks(0x520-0x548)"
+
+      - name: 配置（console + g_serial gadget + pstore + mmc + fb）
+        run: |
+          cd mlinux64
+          export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+          make msm8916_defconfig
+          scripts/config --enable CONFIG_BLK_DEV_INITRD \
+                         --enable CONFIG_RD_GZIP \
+                         --enable CONFIG_DEVTMPFS \
+                         --enable CONFIG_DEVTMPFS_MOUNT \
+                         --enable CONFIG_VT \
+                         --enable CONFIG_VT_CONSOLE \
+                         --enable CONFIG_DUMMY_CONSOLE \
+                         --enable CONFIG_FB \
+                         --enable CONFIG_FB_SIMPLE \
+                         --enable CONFIG_FRAMEBUFFER_CONSOLE \
+                         --enable CONFIG_INPUT_EVDEV \
+                         --enable CONFIG_PSTORE \
+                         --enable CONFIG_PSTORE_RAM \
+                         --enable CONFIG_PSTORE_CONSOLE \
+                         --enable CONFIG_PSTORE_PMSG \
+                         --enable CONFIG_MMC_SDHCI_MSM \
+                         --enable CONFIG_MMC_BLOCK \
+                         --disable CONFIG_DRM_MSM \
+                         --disable CONFIG_QCOM_IOMMU \
+                         --enable CONFIG_SERIAL_EARLYCON \
+                         --enable CONFIG_SERIAL_MSM \
+                         --enable CONFIG_SERIAL_MSM_CONSOLE \
+                         --enable CONFIG_USB_GADGET \
+                         --enable CONFIG_USB_CHIPIDEA \
+                         --enable CONFIG_USB_CHIPIDEA_UDC \
+                         --enable CONFIG_USB_LIBCOMPOSITE \
+                         --enable CONFIG_USB_F_ACM \
+                         --enable CONFIG_USB_F_SERIAL \
+                         --enable CONFIG_USB_G_SERIAL \
+                         --set-val CONFIG_LOG_BUF_SHIFT 19
+          make olddefconfig
+          echo "===== 关键 config 检查 ====="
+          for k in CONFIG_BLK_DEV_INITRD CONFIG_DEVTMPFS CONFIG_VT \
+                   CONFIG_FB CONFIG_FB_SIMPLE CONFIG_FRAMEBUFFER_CONSOLE \
+                   CONFIG_PSTORE CONFIG_PSTORE_RAM CONFIG_PSTORE_CONSOLE \
+                   CONFIG_MMC_SDHCI_MSM CONFIG_MMC_BLOCK \
+                   CONFIG_SERIAL_EARLYCON CONFIG_SERIAL_MSM CONFIG_SERIAL_MSM_CONSOLE \
+                   CONFIG_USB_GADGET CONFIG_USB_CHIPIDEA CONFIG_USB_CHIPIDEA_UDC \
+                   CONFIG_USB_G_SERIAL CONFIG_USB_LIBCOMPOSITE CONFIG_USB_F_ACM \
+                   CONFIG_USB_F_SERIAL; do
+            grep -E "^$k=" .config || echo "[warn] $k 未生效"
+          done
+          grep -q "^# CONFIG_QCOM_IOMMU is not set" .config || echo "[warn] CONFIG_QCOM_IOMMU 仍开着"
+
+      - name: 编译 Image 与 DTB（严格校验产物）
+        run: |
+          cd mlinux64
+          export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+          export CCACHE_DIR=$HOME/.ccache CCACHE_MAXSIZE=2G
+          ccache -z || true
+          make -j$(nproc) CC="ccache aarch64-linux-gnu-gcc" Image Image.gz dtbs > build.log 2>&1 || true
+          ccache -s || true
+          grep -nE "error:|Error [0-9]|fatal error|No rule to make" build.log > errors.txt || true
+          if [ -s errors.txt ]; then
+            echo "===== 错误汇总（$(wc -l < errors.txt) 行）====="
+            head -80 errors.txt
+            exit 1
+          fi
+          if [ ! -s arch/arm64/boot/Image ]; then
+            echo "FATAL: Image 未生成"
+            tail -60 build.log
+            exit 1
+          fi
+          if [ ! -s arch/arm64/boot/Image.gz ]; then
+            echo "FATAL: Image.gz 未生成"
+            tail -60 build.log
+            exit 1
+          fi
+          if [ ! -s arch/arm64/boot/dts/qcom/msm8916-vivo-y21l.dtb ]; then
+            echo "FATAL: 64 位 vivo DTB 未生成"
+            grep -n "vivo" build.log | tail -20
+            exit 1
+          fi
+          echo "===== 产物 ====="
+          ls -l arch/arm64/boot/Image arch/arm64/boot/Image.gz arch/arm64/boot/dts/qcom/msm8916-vivo-y21l.dtb
+          file arch/arm64/boot/Image
+
+      - name: 制作 initramfs（ARM64 freestanding shell init）
+        run: |
+          set -e
+          rm -rf irdir64 && mkdir -p irdir64/dev irdir64/proc irdir64/sys irdir64/tmp irdir64/bin irdir64/sbin
+          # init 由本地 NDK aarch64 clang 编译好提交在仓库里（不依赖 runner 交叉工具链）
+          cp .github/init_arm64 irdir64/init
+          chmod 755 irdir64/init
+          python3 - <<'PY'
+          import sys
+          d = open('irdir64/init','rb').read(20)
+          # e_ident: ELF64 = 2, e_machine aarch64 = 0xb7 (小端 0xb7 0x00)
+          if d[:4] != b'\x7fELF' or d[4] != 2 or d[18] != 0xb7:
+              sys.exit('FATAL: irdir64/init 不是 AArch64 ELF64: %r' % d)
+          print('init arch check OK: AArch64 ELF64')
+          PY
+          file irdir64/init
+          (cd irdir64 && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -9) > initramfs64.cpio.gz
+          ls -l initramfs64.cpio.gz
+
+      - name: 打包 64 位 boot.img（Image @0x80200000 + appended DTB）
+        run: |
+          set -e
+          cp mlinux64/arch/arm64/boot/Image ./Image64
+          cp mlinux64/arch/arm64/boot/Image.gz ./Image64.gz
+          cp mlinux64/arch/arm64/boot/dts/qcom/msm8916-vivo-y21l.dtb ./vivo-y21l-64.dtb
+          # console=ttyGS0 让内核 printk 也走 USB gadget 串口；init 自身 dup3 到 ttyGS0 提供 shell。
+          # earlycon 走硬件 UART 备用（若接了串口线）。
+          CM="console=tty0 console=ttyGS0,115200n8 earlycon=msm_serial_dm,0x78b0000 loglevel=8 ignore_loglevel keep_bootcon clk_ignore_unused pd_ignore_unused panic=5 panic_print=0xff"
+          # 主产物用 gz：boot 分区实测只有 16MB(0x1000000)，未压缩 Image 20MB 刷不进去。
+          python3 .github/mkmainlineboot.py --kernel Image64.gz --ramdisk initramfs64.cpio.gz \
+            --dtb vivo-y21l-64.dtb --append-dtb --cmdline "$CM" --out boot-ml64.img
+          # 未压缩版仅供本地分析（>16MB，不能直接 flash）
+          python3 .github/mkmainlineboot.py --kernel Image64 --ramdisk initramfs64.cpio.gz \
+            --dtb vivo-y21l-64.dtb --append-dtb --cmdline "$CM" --out boot-ml64-raw.img
+          md5sum boot-ml64.img boot-ml64-raw.img
+          SZ=$(stat -c %s boot-ml64.img); [ "$SZ" -le 16777216 ] || { echo "FATAL: boot-ml64.img $SZ > 16MB 分区"; exit 1; }
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mainline64-v14-build
+          path: |
+            Image64
+            Image64.gz
+            vivo-y21l-64.dtb
+            initramfs64.cpio.gz
+            boot-ml64.img
+            boot-ml64-raw.img
+            mlinux64/System.map
+            mlinux64/build.log
+            mlinux64/errors.txt
+          if-no-files-found: warn
