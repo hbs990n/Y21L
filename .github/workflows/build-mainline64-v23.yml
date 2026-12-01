@@ -104,6 +104,11 @@ jobs:
           	seq_printf(m, "WB20 %s addr=0x%02x ret=%d val=0x%02x\n", tag, addr, ret, val);
           }
 
+          static int wb20_quick(struct i2c_adapter *ad, u16 addr)
+          {
+          	return i2c_smbus_xfer(ad, addr, 0, I2C_SMBUS_WRITE, 0, I2C_SMBUS_QUICK, NULL);
+          }
+
           static int wb20_show(struct seq_file *m, void *v)
           {
           	struct device_node *np;
@@ -120,17 +125,13 @@ jobs:
           		   tc->dev.driver ? tc->dev.driver->name : "none",
           		   (unsigned int)tc->addr, tc->irq);
           	vdd = regulator_get(&tc->dev, "vdd");
-          	seq_printf(m, "WB20 vdd get=%ld\n", IS_ERR(vdd) ? PTR_ERR(vdd) : 0L);
           	vio = regulator_get(&tc->dev, "vio");
-          	seq_printf(m, "WB20 vio get=%ld\n", IS_ERR(vio) ? PTR_ERR(vio) : 0L);
-          	if (!IS_ERR(vdd)) {
-          		ret = regulator_enable(vdd);
-          		seq_printf(m, "WB20 vdd en=%d %d\n", ret, ret ? 0 : regulator_get_voltage(vdd));
-          	}
-          	if (!IS_ERR(vio)) {
-          		ret = regulator_enable(vio);
-          		seq_printf(m, "WB20 vio en=%d %d\n", ret, ret ? 0 : regulator_get_voltage(vio));
-          	}
+          	seq_printf(m, "WB20 vdd get=%ld vio get=%ld\n",
+          		   IS_ERR(vdd) ? PTR_ERR(vdd) : 0L, IS_ERR(vio) ? PTR_ERR(vio) : 0L);
+          	if (!IS_ERR(vdd)) { ret = regulator_enable(vdd);
+          		seq_printf(m, "WB20 vdd en=%d %d\n", ret, ret ? 0 : regulator_get_voltage(vdd)); }
+          	if (!IS_ERR(vio)) { ret = regulator_enable(vio);
+          		seq_printf(m, "WB20 vio en=%d %d\n", ret, ret ? 0 : regulator_get_voltage(vio)); }
           	msleep(60);
           	rst = gpiod_get_optional(&tc->dev, "reset", GPIOD_OUT_LOW);
           	seq_printf(m, "WB20 rst=%ld\n", IS_ERR(rst) ? PTR_ERR(rst) : (rst ? 1L : 0L));
@@ -141,10 +142,15 @@ jobs:
           		msleep(200);
           		gpiod_put(rst);
           	}
-          	for (i = 0; i < 3; i++) {
-          		wb20_xfer(m, tc->adapter, 0x20, "syna");
-          		wb20_xfer(m, tc->adapter, 0x14, "goodix");
+          	seq_printf(m, "WB20 quick20=%d quick14=%d\n", wb20_quick(tc->adapter, 0x20), wb20_quick(tc->adapter, 0x14));
+          	seq_puts(m, "WB20 scan:");
+          	for (i = 0x08; i < 0x78; i++) {
+          		if (wb20_quick(tc->adapter, i) == 0)
+          			seq_printf(m, " 0x%02x", i);
           	}
+          	seq_putc(m, '\n');
+          	wb20_xfer(m, tc->adapter, 0x20, "syna");
+          	wb20_xfer(m, tc->adapter, 0x14, "goodix");
           	of_node_put(np);
           	return 0;
           }
