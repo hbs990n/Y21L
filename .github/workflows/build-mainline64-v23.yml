@@ -100,6 +100,7 @@ jobs:
 
           static char g_out[4096];
           static int g_len;
+          static struct gpio_desc *g_rst;
 
           static void out(const char *fmt, ...)
           {
@@ -141,7 +142,7 @@ jobs:
           	if (sscanf(buf, "%23s", cmd) != 1) return n;
 
           	if (!strcmp(cmd, "pwr")) {
-          		struct device_node *np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@70");
+          		struct device_node *np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@20");
           		struct i2c_client *tc = np ? of_find_i2c_device_by_node(np) : NULL;
           		if (tc) {
           			struct regulator *v;
@@ -154,19 +155,34 @@ jobs:
           		}
           		if (np) of_node_put(np);
           		out("WBT pwr done\n");
-          	} else if (!strcmp(cmd, "allreg")) {
-          		struct device_node *np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@70");
+          	} else if (!strcmp(cmd, "tp")) {
+          		/* 一键实验：上电 -> 复位脉冲 -> 扫 i2c5
+          		 * 用法: tp 0=复位释放到低电平, tp 1=释放到高电平 */
+          		struct device_node *np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@20");
           		struct i2c_client *tc = np ? of_find_i2c_device_by_node(np) : NULL;
-          		int k;
-          		if (!tc) { out("WBT allreg no client\n"); if (np) of_node_put(np); return n; }
-          		for (k = 1; k <= 18; k++) {
-          			char nm[12];
-          			struct regulator *v;
-          			snprintf(nm, sizeof(nm), "rg%d", k);
-          			v = regulator_get(&tc->dev, nm);
-          			if (IS_ERR(v)) { out("WBT rg%d err %ld\n", k, PTR_ERR(v)); continue; }
-          			{ int r = regulator_enable(v); out("WBT rg%d en=%d %d\n", k, r, r ? 0 : regulator_get_voltage(v)); }
+          		struct regulator *v;
+          		struct i2c_adapter *ad;
+          		int lvl = 0, k;
+          		sscanf(buf, "%*s %d", &lvl);
+          		if (!tc) { out("WBT tp no client\n"); if (np) of_node_put(np); return n; }
+          		v = regulator_get(&tc->dev, "vdd");
+          		if (!IS_ERR(v)) { regulator_enable(v); out("WBT vdd=%d\n", regulator_get_voltage(v)); }
+          		v = regulator_get(&tc->dev, "vio");
+          		if (!IS_ERR(v)) { regulator_enable(v); out("WBT vio=%d\n", regulator_get_voltage(v)); }
+          		if (!g_rst) g_rst = gpiod_get_optional(&tc->dev, "reset", GPIOD_OUT_HIGH);
+          		if (IS_ERR_OR_NULL(g_rst)) {
+          			out("WBT tp rst err %ld\n", g_rst ? PTR_ERR(g_rst) : -1L); g_rst = NULL;
+          		} else {
+          			gpiod_set_value_cansleep(g_rst, 1); mdelay(60);
+          			gpiod_set_value_cansleep(g_rst, lvl); mdelay(200);
+          			out("WBT tp release=%d\n", lvl);
           		}
+          		ad = i2c_get_adapter(1);
+          		if (ad) {
+          			for (k = 1; k < 128; k++) { u8 vv = 0; if (raw_rd(ad, k, 0, &vv) >= 0) out("WBT ack 1-%02x\n", k); }
+          			i2c_put_adapter(ad);
+          		}
+          		out("WBT tp done\n");
           		of_node_put(np);
           	} else if (!strcmp(cmd, "scan")) {
           		struct i2c_adapter *ad;
@@ -204,8 +220,7 @@ jobs:
           			i2c_put_adapter(ad);
           		}
           	} else if (!strcmp(cmd, "rst")) {
-          		static struct gpio_desc *g_rst;
-          		struct device_node *np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@70");
+          		struct device_node *np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@20");
           		struct i2c_client *tc = np ? of_find_i2c_device_by_node(np) : NULL;
           		a = 0; sscanf(buf, "%*s %d", &a);
           		if (!tc) { out("WBT rst no client\n"); if (np) of_node_put(np); return n; }
