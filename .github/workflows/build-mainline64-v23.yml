@@ -94,6 +94,7 @@ jobs:
           #include <linux/kernel.h>
           #include <linux/printk.h>
           #include <linux/types.h>
+          #include <linux/device.h>
           #include <linux/regulator/consumer.h>
           #include <linux/gpio/driver.h>
           #include <linux/gpio/consumer.h>
@@ -227,6 +228,35 @@ jobs:
           		if (!g_rst) g_rst = gpiod_get_optional(&tc->dev, "reset", GPIOD_OUT_LOW);
           		if (IS_ERR_OR_NULL(g_rst)) { out("WBT rst err %ld\n", g_rst ? PTR_ERR(g_rst) : -1L); g_rst = NULL; }
           		else { gpiod_set_value_cansleep(g_rst, a); out("WBT rst=%d done\n", a); }
+          		of_node_put(np);
+          	} else if (!strcmp(cmd, "allon")) {
+          		/* 一键使能触摸节点声明的全部 rg1..rg18 供电轨（电压用启动时已配置值） */
+          		struct device_node *np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@20");
+          		struct i2c_client *tc = np ? of_find_i2c_device_by_node(np) : NULL;
+          		int q;
+          		if (!tc) { out("WBT allon no client\n"); if (np) of_node_put(np); return n; }
+          		for (q = 1; q <= 18; q++) {
+          			char nm[12]; struct regulator *v; int r;
+          			snprintf(nm, sizeof(nm), "rg%d", q);
+          			v = regulator_get(&tc->dev, nm);
+          			if (IS_ERR(v)) { out("rg%d=%ld\n", q, PTR_ERR(v)); continue; }
+          			r = regulator_enable(v);
+          			out("rg%d en=%d uV=%d\n", q, r, r ? 0 : regulator_get_voltage(v));
+          		}
+          		out("WBT allon done\n");
+          		of_node_put(np);
+          	} else if (!strcmp(cmd, "alloff")) {
+          		struct device_node *np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@20");
+          		struct i2c_client *tc = np ? of_find_i2c_device_by_node(np) : NULL;
+          		int q;
+          		if (!tc) { out("WBT alloff no client\n"); if (np) of_node_put(np); return n; }
+          		for (q = 1; q <= 18; q++) {
+          			char nm[12]; struct regulator *v;
+          			snprintf(nm, sizeof(nm), "rg%d", q);
+          			v = regulator_get(&tc->dev, nm);
+          			if (!IS_ERR(v)) regulator_disable(v);
+          		}
+          		out("WBT alloff done\n");
           		of_node_put(np);
           	} else {
           		out("WBT unknown '%s'\n", cmd);
