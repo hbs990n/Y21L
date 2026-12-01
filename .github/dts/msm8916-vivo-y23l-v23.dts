@@ -68,8 +68,10 @@
 		interrupt-parent = <&tlmm>;
 		interrupts = <13 IRQ_TYPE_EDGE_FALLING>;
 		reset-gpios = <&tlmm 12 GPIO_ACTIVE_LOW>;
+		/* 诊断：vio 暂用 l16（goodix 已验证 l16 可正常上电），
+		 * 原厂 vio 应为 l6(1.8V)；若 l6 解析一直 -EPROBE_DEFER 会卡住 rmi probe。 */
 		vdd-supply = <&pm8916_l16>;
-		vio-supply = <&pm8916_l6>;
+		vio-supply = <&pm8916_l16>;
 		syna,startup-delay-ms = <100>;
 		syna,reset-delay-ms = <50>;
 		pinctrl-names = "default";
