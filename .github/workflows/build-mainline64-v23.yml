@@ -175,15 +175,16 @@ jobs:
           			i2c_put_adapter(ad);
           		}
           	} else if (!strcmp(cmd, "gpio")) {
-          		struct gpio_chip *gc;
+          		struct gpio_device *gdev;
           		struct gpio_desc *gd;
           		a = 0; b = 0;
           		sscanf(buf, "%*s %d %d", &a, &b);
-          		gc = gpiochip_find(NULL, tlmm_match);
-          		if (!gc) { pr_err("WBT no tlmm\n"); return n; }
-          		gd = gpiochip_get_desc(gc, a);
-          		if (IS_ERR(gd)) { pr_err("WBT gpio%d desc err %ld\n", a, PTR_ERR(gd)); return n; }
+          		gdev = gpio_device_find(NULL, tlmm_match);
+          		if (!gdev) { pr_err("WBT no tlmm\n"); return n; }
+          		gd = gpio_device_get_desc(gdev, a);
+          		if (IS_ERR(gd)) { pr_err("WBT gpio%d desc err %ld\n", a, PTR_ERR(gd)); gpio_device_put(gdev); return n; }
           		pr_err("WBT gpio %d=%d r=%d\n", a, b, gpiod_direction_output(gd, b));
+          		gpio_device_put(gdev);
           	} else {
           		pr_err("WBT unknown '%s'\n", cmd);
           	}
