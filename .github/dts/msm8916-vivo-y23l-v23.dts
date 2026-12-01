@@ -71,6 +71,7 @@
 		/* vdd_ana=L16(1.8V)，vcc_i2c=L6(1.8V)，与原厂一致 */
 		vdd-supply = <&pm8916_l16>;
 		vio-supply = <&pm8916_l6>;
+		dummy17-supply = <&pm8916_l17>;
 		syna,startup-delay-ms = <100>;
 		syna,reset-delay-ms = <50>;
 		pinctrl-names = "default";
