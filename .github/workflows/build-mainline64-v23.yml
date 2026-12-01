@@ -165,6 +165,7 @@ jobs:
                          --enable CONFIG_USB_F_ACM \
                          --enable CONFIG_USB_F_SERIAL \
                          --enable CONFIG_USB_G_SERIAL \
+                         --enable CONFIG_DYNAMIC_DEBUG \
                          --set-val CONFIG_LOG_BUF_SHIFT 19
           make olddefconfig
           echo "===== 关键 config 检查 ====="
@@ -249,7 +250,7 @@ jobs:
           cp mlinux64/arch/arm64/boot/Image.gz ./Image64.gz
           cp mlinux64/arch/arm64/boot/dts/qcom/msm8916-vivo-y23l.dtb ./vivo-y23l-64.dtb
           # 保持 v19 起的 cmdline：去掉 earlycon=..., 只保留普通 console（走 msm_console_setup 会先开 clock）。
-          CM="console=tty0 console=ttyGS0,115200n8 loglevel=8 ignore_loglevel keep_bootcon clk_ignore_unused pd_ignore_unused panic=5 panic_print=0xff"
+          CM="console=tty0 console=ttyGS0,115200n8 loglevel=8 ignore_loglevel keep_bootcon clk_ignore_unused pd_ignore_unused panic=5 panic_print=0xff deferred_probe_timeout=0 dyndbg=\"file rmi_i2c.c +p\""
           # 主产物用 gz：boot 分区实测只有 16MB(0x1000000)，未压缩 Image 20MB 刷不进去。
           python3 .github/mkmainlineboot.py --kernel Image64.gz --ramdisk initramfs64.cpio.gz \
             --dtb vivo-y23l-64.dtb --append-dtb --cmdline "$CM" --out boot-ml64.img
