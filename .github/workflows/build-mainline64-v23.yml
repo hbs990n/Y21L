@@ -162,6 +162,18 @@ jobs:
           			seq_printf(m, " 0x%02x", i);
           	}
           	seq_putc(m, '\n');
+          	{
+          		int nr;
+          		seq_puts(m, "WB20 allbus:");
+          		for (nr = 0; nr < 8; nr++) {
+          			struct i2c_adapter *ad = i2c_get_adapter(nr);
+          			if (!ad) continue;
+          			seq_printf(m, " [%d]20=%d,14=%d", nr,
+          				   wb20_probe_addr(ad, 0x20), wb20_probe_addr(ad, 0x14));
+          			i2c_put_adapter(ad);
+          		}
+          		seq_putc(m, '\n');
+          	}
           	wb20_xfer(m, tc->adapter, 0x20, "syna");
           	wb20_xfer(m, tc->adapter, 0x14, "goodix");
           	of_node_put(np);
