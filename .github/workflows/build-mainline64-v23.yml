@@ -141,11 +141,6 @@ jobs:
           	}
           	msleep(300);
 
-          	bus_rescan_devices(&i2c_bus_type);
-          	pr_err("WB20 bound_after_rescan=%s\n",
-          	       tc->dev.driver ? tc->dev.driver->name : "none");
-          	msleep(200);
-
           	for (i = 0; i < 3; i++) {
           		wb20_xfer(tc->adapter, 0x20, "syna");
           		wb20_xfer(tc->adapter, 0x14, "goodix");
