@@ -112,9 +112,9 @@ jobs:
                 struct regulator *vdd, *vio;
                 int i, ret;
 
-                pr_err("WB20 thread up\n");
-                ssleep(60);
-                pr_err("WB20 thread probe start\n");
+                pr_err("WB20 thread up j=%lu HZ=%d\n", jiffies, HZ);
+                mdelay(45000);
+                pr_err("WB20 thread probe start j=%lu\n", jiffies);
                 np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@20");
                 if (!np) {
                         pr_err("WB20 no touch node\n");
