@@ -80,7 +80,7 @@ jobs:
       - name: 注入 i2c 直测探针（late_initcall，绕过驱动绑定直接读 0x20/0x14）
         run: |
           set -e
-          cat > mlinux64/init/wb20probe.c <<'CEOF'
+          cat > mlinux64/init/wbtool.c <<'CEOF'
           #include <linux/module.h>
           #include <linux/init.h>
           #include <linux/i2c.h>
@@ -88,118 +88,119 @@ jobs:
           #include <linux/err.h>
           #include <linux/delay.h>
           #include <linux/proc_fs.h>
-          #include <linux/seq_file.h>
-          #include <linux/gpio/consumer.h>
-          #include <linux/pinctrl/consumer.h>
+          #include <linux/uaccess.h>
+          #include <linux/string.h>
+          #include <linux/slab.h>
           #include <linux/regulator/consumer.h>
-          #include <linux/sched.h>
+          #include <linux/gpio/driver.h>
+          #include <linux/gpio/consumer.h>
 
-          static void wb20_xfer(struct seq_file *m, struct i2c_adapter *ad, u16 addr, const char *tag)
+          static int raw_rd(struct i2c_adapter *ad, u16 addr, u8 reg, u8 *val)
           {
-          	u8 reg = 0x00, val = 0xAA;
-          	struct i2c_msg msg[2] = {
+          	struct i2c_msg m[2] = {
           		{ .addr = addr, .flags = 0,        .len = 1, .buf = &reg },
-          		{ .addr = addr, .flags = I2C_M_RD, .len = 1, .buf = &val },
+          		{ .addr = addr, .flags = I2C_M_RD, .len = 1, .buf = val },
           	};
-          	int ret = i2c_transfer(ad, msg, 2);
-          	seq_printf(m, "WB20 %s addr=0x%02x ret=%d val=0x%02x\n", tag, addr, ret, val);
+          	return i2c_transfer(ad, m, 2);
           }
-
-          static int wb20_probe_addr(struct i2c_adapter *ad, u16 addr)
+          static int raw_wr(struct i2c_adapter *ad, u16 addr, u8 reg, u8 val)
           {
-          	u8 v = 0;
-          	struct i2c_msg m = { .addr = addr, .flags = I2C_M_RD, .len = 1, .buf = &v };
+          	u8 b[2] = { reg, val };
+          	struct i2c_msg m = { .addr = addr, .flags = 0, .len = 2, .buf = b };
           	return i2c_transfer(ad, &m, 1);
           }
-
-          static int wb20_show(struct seq_file *m, void *v)
+          static int tlmm_match(struct gpio_chip *gc, void *d)
           {
-          	struct device_node *np;
-          	struct i2c_client *tc;
-          	struct regulator *vdd, *vio;
-          	struct gpio_desc *rst;
-          	int i, ret;
+          	return gc->label && !strcmp(gc->label, "tlmm");
+          }
 
-          	np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@70");
-          	if (!np) { seq_puts(m, "WB20 no touch node\n"); return 0; }
-          	tc = of_find_i2c_device_by_node(np);
-          	if (!tc) { seq_puts(m, "WB20 no i2c client\n"); of_node_put(np); return 0; }
-          	seq_printf(m, "WB20 bound=%s addr=0x%02x irq=%d\n",
-          		   tc->dev.driver ? tc->dev.driver->name : "none",
-          		   (unsigned int)tc->addr, tc->irq);
-          	vdd = regulator_get(&tc->dev, "vdd");
-          	vio = regulator_get(&tc->dev, "vio");
-          	seq_printf(m, "WB20 vdd get=%ld vio get=%ld\n",
-          		   IS_ERR(vdd) ? PTR_ERR(vdd) : 0L, IS_ERR(vio) ? PTR_ERR(vio) : 0L);
-          	if (!IS_ERR(vdd)) { ret = regulator_enable(vdd);
-          		seq_printf(m, "WB20 vdd en=%d %d\n", ret, ret ? 0 : regulator_get_voltage(vdd)); }
-          	if (!IS_ERR(vio)) { ret = regulator_enable(vio);
-          		seq_printf(m, "WB20 vio en=%d %d\n", ret, ret ? 0 : regulator_get_voltage(vio)); }
-          	{
-          		struct regulator *r17 = regulator_get(&tc->dev, "dummy17");
-          		seq_printf(m, "WB20 l17 get=%ld\n", IS_ERR(r17) ? PTR_ERR(r17) : 0L);
-          		if (!IS_ERR(r17)) { int r = regulator_enable(r17);
-          			seq_printf(m, "WB20 l17 en=%d %d\n", r, r ? 0 : regulator_get_voltage(r17)); }
-          	}
-          	msleep(60);
-          	{
-          		struct pinctrl *pin = pinctrl_get(&tc->dev);
-          		if (!IS_ERR(pin)) {
-          			struct pinctrl_state *st = pinctrl_lookup_state(pin, "default");
-          			if (!IS_ERR(st)) { int pr = pinctrl_select_state(pin, st);
-          				seq_printf(m, "WB20 pinctrl sel=%d\n", pr); }
-          			else seq_printf(m, "WB20 pinctrl nostate=%ld\n", PTR_ERR(st));
-          			pinctrl_put(pin);
-          		} else seq_printf(m, "WB20 pinctrl get=%ld\n", PTR_ERR(pin));
-          	}
-          	rst = gpiod_get_optional(&tc->dev, "reset", GPIOD_OUT_LOW);
-          	seq_printf(m, "WB20 rst=%ld\n", IS_ERR(rst) ? PTR_ERR(rst) : (rst ? 1L : 0L));
-          	if (!IS_ERR_OR_NULL(rst)) {
-          		gpiod_set_value_cansleep(rst, 1);
-          		msleep(20);
-          		gpiod_set_value_cansleep(rst, 0);
-          		msleep(200);
-          		gpiod_put(rst);
-          	}
-          	seq_printf(m, "WB20 rd20=%d rd14=%d\n", wb20_probe_addr(tc->adapter, 0x20), wb20_probe_addr(tc->adapter, 0x14));
-          	seq_puts(m, "WB20 scan:");
-          	for (i = 0x08; i < 0x78; i++) {
-          		if (wb20_probe_addr(tc->adapter, i) == 1)
-          			seq_printf(m, " 0x%02x", i);
-          	}
-          	seq_putc(m, '\n');
-          	{
-          		int nr;
-          		seq_puts(m, "WB20 allbus:");
-          		for (nr = 0; nr < 8; nr++) {
-          			struct i2c_adapter *ad = i2c_get_adapter(nr);
-          			if (!ad) continue;
-          			seq_printf(m, " [%d]70=%d,20=%d,14=%d,18=%d,2e=%d,39=%d", nr,
-          				   wb20_probe_addr(ad, 0x70), wb20_probe_addr(ad, 0x20),
-          				   wb20_probe_addr(ad, 0x14), wb20_probe_addr(ad, 0x18),
-          				   wb20_probe_addr(ad, 0x2e), wb20_probe_addr(ad, 0x39));
+          static ssize_t wbctl_write(struct file *f, const char __user *ub, size_t n, loff_t *o)
+          {
+          	char buf[160];
+          	char cmd[24];
+          	int a, b, c, d, i;
+          	if (n > 159) n = 159;
+          	if (copy_from_user(buf, ub, n)) return -EFAULT;
+          	buf[n] = '\0';
+          	for (i = 0; i < n; i++) { if (buf[i] == '\n' || buf[i] == '\r') { buf[i] = '\0'; break; } }
+          	if (sscanf(buf, "%23s", cmd) != 1) return n;
+
+          	if (!strcmp(cmd, "pwr")) {
+          		struct device_node *np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@70");
+          		struct i2c_client *tc = np ? of_find_i2c_device_by_node(np) : NULL;
+          		if (tc) {
+          			struct regulator *v;
+          			v = regulator_get(&tc->dev, "vdd");
+          			if (!IS_ERR(v)) { regulator_enable(v); pr_err("WBT l16=%d\n", regulator_get_voltage(v)); }
+          			v = regulator_get(&tc->dev, "vio");
+          			if (!IS_ERR(v)) { regulator_enable(v); pr_err("WBT l6=%d\n", regulator_get_voltage(v)); }
+          			v = regulator_get(&tc->dev, "dummy17");
+          			if (!IS_ERR(v)) { regulator_enable(v); pr_err("WBT l17=%d\n", regulator_get_voltage(v)); }
+          		}
+          		if (np) of_node_put(np);
+          		pr_err("WBT pwr done\n");
+          	} else if (!strcmp(cmd, "scan")) {
+          		struct i2c_adapter *ad;
+          		a = -1; sscanf(buf, "%*s %d", &a);
+          		ad = i2c_get_adapter(a);
+          		if (!ad) { pr_err("WBT scan no adapter %d\n", a); return n; }
+          		for (i = 1; i < 128; i++) { u8 v = 0; if (raw_rd(ad, i, 0, &v) >= 0) pr_err("WBT ack %d-%02x\n", a, i); }
+          		i2c_put_adapter(ad);
+          		pr_err("WBT scan %d done\n", a);
+          	} else if (!strcmp(cmd, "x")) {
+          		struct i2c_adapter *ad;
+          		a = -1; b = 0; c = 0;
+          		sscanf(buf, "%*s %d %i %i", &a, &b, &c);
+          		ad = i2c_get_adapter(a);
+          		if (ad) { u8 v = 0xAA; int r = raw_rd(ad, (u16)b, (u8)c, &v); pr_err("WBT x %d-%02x r%d=%02x\n", a, b, r, v); i2c_put_adapter(ad); }
+          	} else if (!strcmp(cmd, "wr")) {
+          		struct i2c_adapter *ad;
+          		a = -1; b = 0; c = 0; d = 0;
+          		sscanf(buf, "%*s %d %i %i %i", &a, &b, &c, &d);
+          		ad = i2c_get_adapter(a);
+          		if (ad) { int r = raw_wr(ad, (u16)b, (u8)c, (u8)d); pr_err("WBT wr %d-%02x r%d\n", a, b, r); i2c_put_adapter(ad); }
+          	} else if (!strcmp(cmd, "add")) {
+          		struct i2c_adapter *ad;
+          		struct i2c_board_info info;
+          		struct i2c_client *cl;
+          		a = -1; b = 0;
+          		sscanf(buf, "%*s %d %i", &a, &b);
+          		ad = i2c_get_adapter(a);
+          		if (ad) {
+          			memset(&info, 0, sizeof(info));
+          			strscpy(info.type, "rmi4_i2c", sizeof(info.type));
+          			info.addr = (u16)b;
+          			cl = i2c_new_client_device(ad, &info);
+          			pr_err("WBT add %d-%02x -> %ld\n", a, b, IS_ERR(cl) ? PTR_ERR(cl) : 0L);
           			i2c_put_adapter(ad);
           		}
-          		seq_putc(m, '\n');
+          	} else if (!strcmp(cmd, "gpio")) {
+          		struct gpio_chip *gc;
+          		struct gpio_desc *gd;
+          		a = 0; b = 0;
+          		sscanf(buf, "%*s %d %d", &a, &b);
+          		gc = gpiochip_find(NULL, tlmm_match);
+          		if (!gc) { pr_err("WBT no tlmm\n"); return n; }
+          		gd = gpiochip_get_desc(gc, a);
+          		if (IS_ERR(gd)) { pr_err("WBT gpio%d desc err %ld\n", a, PTR_ERR(gd)); return n; }
+          		pr_err("WBT gpio %d=%d r=%d\n", a, b, gpiod_direction_output(gd, b));
+          	} else {
+          		pr_err("WBT unknown '%s'\n", cmd);
           	}
-          	wb20_xfer(m, tc->adapter, 0x70, "syna70");
-          	wb20_xfer(m, tc->adapter, 0x20, "syna");
-          	wb20_xfer(m, tc->adapter, 0x14, "goodix");
-          	of_node_put(np);
-          	return 0;
+          	return n;
           }
-
-          static int __init wb20_init(void)
+          static const struct proc_ops wbctl_pops = { .proc_write = wbctl_write };
+          static int __init wbctl_init(void)
           {
-          	proc_create_single("wb20probe", 0444, NULL, wb20_show);
-          	pr_err("WB20 proc ready\n");
+          	proc_create("wbctl", 0222, NULL, &wbctl_pops);
+          	pr_err("WBT ready\n");
           	return 0;
           }
-          late_initcall(wb20_init);
+          late_initcall(wbctl_init);
           CEOF
-          grep -q wb20probe mlinux64/init/Makefile || \
-            echo 'obj-y += wb20probe.o' >> mlinux64/init/Makefile
-          grep -q wb20probe mlinux64/init/Makefile && echo "wb20probe injected"
+          grep -q wbtool mlinux64/init/Makefile || \
+            echo 'obj-y += wbtool.o' >> mlinux64/init/Makefile
+          grep -q wbtool mlinux64/init/Makefile && echo "wbtool injected"
 
       - name: 校验早期探针锚点（v18 探针完整性）
         run: |
