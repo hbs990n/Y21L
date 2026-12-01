@@ -154,6 +154,20 @@ jobs:
           		}
           		if (np) of_node_put(np);
           		out("WBT pwr done\n");
+          	} else if (!strcmp(cmd, "allreg")) {
+          		struct device_node *np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@70");
+          		struct i2c_client *tc = np ? of_find_i2c_device_by_node(np) : NULL;
+          		int k;
+          		if (!tc) { out("WBT allreg no client\n"); if (np) of_node_put(np); return n; }
+          		for (k = 1; k <= 18; k++) {
+          			char nm[12];
+          			struct regulator *v;
+          			snprintf(nm, sizeof(nm), "rg%d", k);
+          			v = regulator_get(&tc->dev, nm);
+          			if (IS_ERR(v)) { out("WBT rg%d err %ld\n", k, PTR_ERR(v)); continue; }
+          			{ int r = regulator_enable(v); out("WBT rg%d en=%d %d\n", k, r, r ? 0 : regulator_get_voltage(v)); }
+          		}
+          		of_node_put(np);
           	} else if (!strcmp(cmd, "scan")) {
           		struct i2c_adapter *ad;
           		a = -1; sscanf(buf, "%*s %d", &a);
@@ -190,14 +204,14 @@ jobs:
           			i2c_put_adapter(ad);
           		}
           	} else if (!strcmp(cmd, "rst")) {
+          		static struct gpio_desc *g_rst;
           		struct device_node *np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@70");
           		struct i2c_client *tc = np ? of_find_i2c_device_by_node(np) : NULL;
-          		struct gpio_desc *r;
           		a = 0; sscanf(buf, "%*s %d", &a);
           		if (!tc) { out("WBT rst no client\n"); if (np) of_node_put(np); return n; }
-          		r = gpiod_get_optional(&tc->dev, "reset", GPIOD_OUT_LOW);
-          		if (IS_ERR_OR_NULL(r)) { out("WBT rst err %ld\n", r ? PTR_ERR(r) : -1L); }
-          		else { gpiod_set_value_cansleep(r, a); out("WBT rst=%d done\n", a); }
+          		if (!g_rst) g_rst = gpiod_get_optional(&tc->dev, "reset", GPIOD_OUT_LOW);
+          		if (IS_ERR_OR_NULL(g_rst)) { out("WBT rst err %ld\n", g_rst ? PTR_ERR(g_rst) : -1L); g_rst = NULL; }
+          		else { gpiod_set_value_cansleep(g_rst, a); out("WBT rst=%d done\n", a); }
           		of_node_put(np);
           	} else {
           		out("WBT unknown '%s'\n", cmd);
