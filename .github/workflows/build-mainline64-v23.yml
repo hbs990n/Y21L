@@ -135,6 +135,12 @@ jobs:
           		seq_printf(m, "WB20 vdd en=%d %d\n", ret, ret ? 0 : regulator_get_voltage(vdd)); }
           	if (!IS_ERR(vio)) { ret = regulator_enable(vio);
           		seq_printf(m, "WB20 vio en=%d %d\n", ret, ret ? 0 : regulator_get_voltage(vio)); }
+          	{
+          		struct regulator *r17 = regulator_get(&tc->dev, "dummy17");
+          		seq_printf(m, "WB20 l17 get=%ld\n", IS_ERR(r17) ? PTR_ERR(r17) : 0L);
+          		if (!IS_ERR(r17)) { int r = regulator_enable(r17);
+          			seq_printf(m, "WB20 l17 en=%d %d\n", r, r ? 0 : regulator_get_voltage(r17)); }
+          	}
           	msleep(60);
           	{
           		struct pinctrl *pin = pinctrl_get(&tc->dev);
@@ -168,8 +174,10 @@ jobs:
           		for (nr = 0; nr < 8; nr++) {
           			struct i2c_adapter *ad = i2c_get_adapter(nr);
           			if (!ad) continue;
-          			seq_printf(m, " [%d]20=%d,14=%d", nr,
-          				   wb20_probe_addr(ad, 0x20), wb20_probe_addr(ad, 0x14));
+          			seq_printf(m, " [%d]70=%d,20=%d,14=%d,18=%d,2e=%d,39=%d", nr,
+          				   wb20_probe_addr(ad, 0x70), wb20_probe_addr(ad, 0x20),
+          				   wb20_probe_addr(ad, 0x14), wb20_probe_addr(ad, 0x18),
+          				   wb20_probe_addr(ad, 0x2e), wb20_probe_addr(ad, 0x39));
           			i2c_put_adapter(ad);
           		}
           		seq_putc(m, '\n');
