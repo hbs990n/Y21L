@@ -715,7 +715,7 @@ def wb64_serial_marks(path):
     if '#include <linux/slab.h>' not in src:
         src = src.replace('#include <linux/', '#include <linux/slab.h>\n#include <linux/', 1)
     # 宏放到最后一个 #include 之后
-    idx = src.rfind('#include ')
+    idx = src.find('#include ')
     if idx < 0:
         print('ERROR: msm_serial.c no include'); sys.exit(1)
     eol = src.find('\n', idx) + 1
@@ -802,7 +802,7 @@ def wb64_insert_macro(src):
         src = src.replace('#include <linux/', '#include <asm/memory.h>\n#include <linux/', 1)
     if '#include <linux/slab.h>' not in src:
         src = src.replace('#include <linux/', '#include <linux/slab.h>\n#include <linux/', 1)
-    i = src.rfind('#include ')
+    i = src.find('#include ')
     assert i >= 0
     e = src.find('\n', i) + 1
     return src[:e] + macro + src[e:]
