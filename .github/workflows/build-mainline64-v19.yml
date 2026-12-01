@@ -4,7 +4,8 @@ name: build-mainline64-v19
 # v18 判读钉死：abort PC=msm_reset_dm_count+0x48，调用栈 console_unlock->vprintk->
 #   msm_serial_early_write_dm->msm_reset_dm_count，FAR=0xff5fd008(UARTDM SR, base+0x08)；
 #   earlycon 路径不 clk_prepare_enable，碰未开时钟的 UART MMIO => synchronous external abort。
-# v19 同时去掉 cmdline 的 earlycon=... 并 --disable CONFIG_SERIAL_EARLYCON，双保险确认元凶。
+# v19 只做一处有效改动：cmdline 去掉 earlycon=...（CONFIG_SERIAL_EARLYCON 由 Kconfig 依赖强制=y，
+#   无法 --disable，但 earlycon 是否激活取决于 cmdline 的 earlycon token，去掉即不激活）。
 # 产物名独立 mainline64-v19-build，避免覆盖 v18 artifact。
 #
 # 64 位专用构建工作流（2026-11-30 新建）
@@ -163,7 +164,9 @@ jobs:
             grep -E "^$k=" .config || echo "[warn] $k 未生效"
           done
           grep -q "^# CONFIG_QCOM_IOMMU is not set" .config || echo "[warn] CONFIG_QCOM_IOMMU 仍开着"
-          grep -q "^# CONFIG_SERIAL_EARLYCON is not set" .config || { echo "FATAL: CONFIG_SERIAL_EARLYCON 仍开着，v19 对照实验失效"; exit 1; }
+          # Kconfig 依赖会把 CONFIG_SERIAL_EARLYCON 强制打开，--disable 无效；
+          # 但 earlycon 是否激活由 cmdline 的 earlycon= 参数决定（v19 已去掉），故只告警不阻断。
+          grep -q "^# CONFIG_SERIAL_EARLYCON is not set" .config || echo "[info] CONFIG_SERIAL_EARLYCON=y 由依赖强制；cmdline 已去掉 earlycon=，不会激活"
 
       - name: 编译 Image 与 DTB（严格校验产物）
         run: |
