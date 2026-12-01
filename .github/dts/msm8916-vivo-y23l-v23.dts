@@ -62,12 +62,12 @@
 &blsp_i2c5 {
 	status = "okay";
 
-	touchscreen@20 {
+	touchscreen@70 {
 		compatible = "syna,rmi4-i2c";
-		reg = <0x20>;
+		reg = <0x70>;
 		interrupt-parent = <&tlmm>;
 		interrupts = <13 IRQ_TYPE_EDGE_FALLING>;
-		reset-gpios = <&tlmm 12 GPIO_ACTIVE_LOW>;
+		reset-gpios = <&tlmm 12 GPIO_ACTIVE_HIGH>;
 		/* vdd_ana=L16(1.8V)，vcc_i2c=L6(1.8V)，与原厂一致 */
 		vdd-supply = <&pm8916_l16>;
 		vio-supply = <&pm8916_l6>;
