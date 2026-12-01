@@ -104,9 +104,11 @@ jobs:
           	seq_printf(m, "WB20 %s addr=0x%02x ret=%d val=0x%02x\n", tag, addr, ret, val);
           }
 
-          static int wb20_quick(struct i2c_adapter *ad, u16 addr)
+          static int wb20_probe_addr(struct i2c_adapter *ad, u16 addr)
           {
-          	return i2c_smbus_xfer(ad, addr, 0, I2C_SMBUS_WRITE, 0, I2C_SMBUS_QUICK, NULL);
+          	u8 v = 0;
+          	struct i2c_msg m = { .addr = addr, .flags = I2C_M_RD, .len = 1, .buf = &v };
+          	return i2c_transfer(ad, &m, 1);
           }
 
           static int wb20_show(struct seq_file *m, void *v)
@@ -142,10 +144,10 @@ jobs:
           		msleep(200);
           		gpiod_put(rst);
           	}
-          	seq_printf(m, "WB20 quick20=%d quick14=%d\n", wb20_quick(tc->adapter, 0x20), wb20_quick(tc->adapter, 0x14));
+          	seq_printf(m, "WB20 rd20=%d rd14=%d\n", wb20_probe_addr(tc->adapter, 0x20), wb20_probe_addr(tc->adapter, 0x14));
           	seq_puts(m, "WB20 scan:");
           	for (i = 0x08; i < 0x78; i++) {
-          		if (wb20_quick(tc->adapter, i) == 0)
+          		if (wb20_probe_addr(tc->adapter, i) == 1)
           			seq_printf(m, " 0x%02x", i);
           	}
           	seq_putc(m, '\n');
