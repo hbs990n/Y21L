@@ -109,10 +109,6 @@ jobs:
           	struct i2c_msg m = { .addr = addr, .flags = 0, .len = 2, .buf = b };
           	return i2c_transfer(ad, &m, 1);
           }
-          static int tlmm_match(struct gpio_chip *gc, void *d)
-          {
-          	return gc->label && !strcmp(gc->label, "tlmm");
-          }
 
           static ssize_t wbctl_write(struct file *f, const char __user *ub, size_t n, loff_t *o)
           {
@@ -174,17 +170,16 @@ jobs:
           			pr_err("WBT add %d-%02x -> %ld\n", a, b, IS_ERR(cl) ? PTR_ERR(cl) : 0L);
           			i2c_put_adapter(ad);
           		}
-          	} else if (!strcmp(cmd, "gpio")) {
-          		struct gpio_device *gdev;
-          		struct gpio_desc *gd;
-          		a = 0; b = 0;
-          		sscanf(buf, "%*s %d %d", &a, &b);
-          		gdev = gpio_device_find(NULL, tlmm_match);
-          		if (!gdev) { pr_err("WBT no tlmm\n"); return n; }
-          		gd = gpio_device_get_desc(gdev, a);
-          		if (IS_ERR(gd)) { pr_err("WBT gpio%d desc err %ld\n", a, PTR_ERR(gd)); gpio_device_put(gdev); return n; }
-          		pr_err("WBT gpio %d=%d r=%d\n", a, b, gpiod_direction_output(gd, b));
-          		gpio_device_put(gdev);
+          	} else if (!strcmp(cmd, "rst")) {
+          		struct device_node *np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@70");
+          		struct i2c_client *tc = np ? of_find_i2c_device_by_node(np) : NULL;
+          		struct gpio_desc *r;
+          		a = 0; sscanf(buf, "%*s %d", &a);
+          		if (!tc) { pr_err("WBT rst no client\n"); if (np) of_node_put(np); return n; }
+          		r = gpiod_get_optional(&tc->dev, "reset", GPIOD_OUT_LOW);
+          		if (IS_ERR_OR_NULL(r)) { pr_err("WBT rst err %ld\n", r ? PTR_ERR(r) : -1L); }
+          		else { gpiod_set_value_cansleep(r, a); pr_err("WBT rst=%d done\n", a); }
+          		of_node_put(np);
           	} else {
           		pr_err("WBT unknown '%s'\n", cmd);
           	}
