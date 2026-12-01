@@ -77,6 +77,64 @@ jobs:
           tail -3 mlinux64/arch/arm64/boot/dts/qcom/Makefile
           echo "Y23L DTS injected (v23)"
 
+      - name: 注入 i2c 直测探针（late_initcall，绕过驱动绑定直接读 0x20/0x14）
+        run: |
+          set -e
+          cat > mlinux64/init/wb20probe.c <<'CEOF'
+          #include <linux/module.h>
+          #include <linux/init.h>
+          #include <linux/i2c.h>
+          #include <linux/delay.h>
+          #include <linux/string.h>
+          #include <linux/of.h>
+
+          static void wb20_xfer(struct i2c_adapter *ad, u16 addr, const char *tag)
+          {
+          	u8 reg = 0x00, val = 0xAA;
+          	struct i2c_msg m[2] = {
+          		{ .addr = addr, .flags = 0,        .len = 1, .buf = &reg },
+          		{ .addr = addr, .flags = I2C_M_RD, .len = 1, .buf = &val },
+          	};
+          	int ret = i2c_transfer(ad, m, 2);
+          	pr_err("WB20 %s addr=0x%02x ret=%d val=0x%02x\n", tag, addr, ret, val);
+          }
+
+          static int __init wb20_init(void)
+          {
+          	struct i2c_adapter *ad = NULL;
+          	int i;
+          	for (i = 0; i < 16; i++) {
+          		struct i2c_adapter *a = i2c_get_adapter(i);
+          		const char *fn;
+          		if (!a)
+          			continue;
+          		fn = a->dev.of_node ? of_node_full_name(a->dev.of_node) : "-";
+          		pr_err("WB20 adapter %d name=%s of=%s\n", i, a->name, fn);
+          		if (a->dev.of_node && strstr(fn, "78b9000")) {
+          			ad = a;
+          			break;
+          		}
+          		i2c_put_adapter(a);
+          	}
+          	if (!ad) {
+          		pr_err("WB20 no 78b9000 adapter found\n");
+          		return 0;
+          	}
+          	msleep(200);
+          	for (i = 0; i < 3; i++) {
+          		wb20_xfer(ad, 0x20, "syna");
+          		wb20_xfer(ad, 0x14, "goodix");
+          		msleep(100);
+          	}
+          	i2c_put_adapter(ad);
+          	return 0;
+          }
+          late_initcall(wb20_init);
+          CEOF
+          grep -q wb20probe mlinux64/init/Makefile || \
+            echo 'obj-y += wb20probe.o' >> mlinux64/init/Makefile
+          grep -q wb20probe mlinux64/init/Makefile && echo "wb20probe injected"
+
       - name: 校验早期探针锚点（v18 探针完整性）
         run: |
           set -e
