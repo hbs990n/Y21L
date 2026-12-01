@@ -91,10 +91,28 @@ jobs:
           #include <linux/uaccess.h>
           #include <linux/string.h>
           #include <linux/slab.h>
+          #include <linux/kernel.h>
+          #include <linux/printk.h>
+          #include <linux/types.h>
           #include <linux/regulator/consumer.h>
           #include <linux/gpio/driver.h>
           #include <linux/gpio/consumer.h>
 
+          static char g_out[4096];
+          static int g_len;
+
+          static void out(const char *fmt, ...)
+          {
+          	va_list ap;
+          	int r;
+          	if (g_len > 3800)
+          		return;
+          	va_start(ap, fmt);
+          	r = vsnprintf(g_out + g_len, sizeof(g_out) - g_len, fmt, ap);
+          	va_end(ap);
+          	if (r > 0)
+          		g_len += r;
+          }
           static int raw_rd(struct i2c_adapter *ad, u16 addr, u8 reg, u8 *val)
           {
           	struct i2c_msg m[2] = {
@@ -115,6 +133,7 @@ jobs:
           	char buf[160];
           	char cmd[24];
           	int a, b, c, d, i;
+          	g_len = 0;
           	if (n > 159) n = 159;
           	if (copy_from_user(buf, ub, n)) return -EFAULT;
           	buf[n] = '\0';
@@ -127,34 +146,34 @@ jobs:
           		if (tc) {
           			struct regulator *v;
           			v = regulator_get(&tc->dev, "vdd");
-          			if (!IS_ERR(v)) { regulator_enable(v); pr_err("WBT l16=%d\n", regulator_get_voltage(v)); }
+          			if (!IS_ERR(v)) { regulator_enable(v); out("WBT l16=%d\n", regulator_get_voltage(v)); }
           			v = regulator_get(&tc->dev, "vio");
-          			if (!IS_ERR(v)) { regulator_enable(v); pr_err("WBT l6=%d\n", regulator_get_voltage(v)); }
+          			if (!IS_ERR(v)) { regulator_enable(v); out("WBT l6=%d\n", regulator_get_voltage(v)); }
           			v = regulator_get(&tc->dev, "dummy17");
-          			if (!IS_ERR(v)) { regulator_enable(v); pr_err("WBT l17=%d\n", regulator_get_voltage(v)); }
+          			if (!IS_ERR(v)) { regulator_enable(v); out("WBT l17=%d\n", regulator_get_voltage(v)); }
           		}
           		if (np) of_node_put(np);
-          		pr_err("WBT pwr done\n");
+          		out("WBT pwr done\n");
           	} else if (!strcmp(cmd, "scan")) {
           		struct i2c_adapter *ad;
           		a = -1; sscanf(buf, "%*s %d", &a);
           		ad = i2c_get_adapter(a);
-          		if (!ad) { pr_err("WBT scan no adapter %d\n", a); return n; }
-          		for (i = 1; i < 128; i++) { u8 v = 0; if (raw_rd(ad, i, 0, &v) >= 0) pr_err("WBT ack %d-%02x\n", a, i); }
+          		if (!ad) { out("WBT scan no adapter %d\n", a); return n; }
+          		for (i = 1; i < 128; i++) { u8 v = 0; if (raw_rd(ad, i, 0, &v) >= 0) out("WBT ack %d-%02x\n", a, i); }
           		i2c_put_adapter(ad);
-          		pr_err("WBT scan %d done\n", a);
+          		out("WBT scan %d done\n", a);
           	} else if (!strcmp(cmd, "x")) {
           		struct i2c_adapter *ad;
           		a = -1; b = 0; c = 0;
           		sscanf(buf, "%*s %d %i %i", &a, &b, &c);
           		ad = i2c_get_adapter(a);
-          		if (ad) { u8 v = 0xAA; int r = raw_rd(ad, (u16)b, (u8)c, &v); pr_err("WBT x %d-%02x r%d=%02x\n", a, b, r, v); i2c_put_adapter(ad); }
+          		if (ad) { u8 v = 0xAA; int r = raw_rd(ad, (u16)b, (u8)c, &v); out("WBT x %d-%02x r%d=%02x\n", a, b, r, v); i2c_put_adapter(ad); }
           	} else if (!strcmp(cmd, "wr")) {
           		struct i2c_adapter *ad;
           		a = -1; b = 0; c = 0; d = 0;
           		sscanf(buf, "%*s %d %i %i %i", &a, &b, &c, &d);
           		ad = i2c_get_adapter(a);
-          		if (ad) { int r = raw_wr(ad, (u16)b, (u8)c, (u8)d); pr_err("WBT wr %d-%02x r%d\n", a, b, r); i2c_put_adapter(ad); }
+          		if (ad) { int r = raw_wr(ad, (u16)b, (u8)c, (u8)d); out("WBT wr %d-%02x r%d\n", a, b, r); i2c_put_adapter(ad); }
           	} else if (!strcmp(cmd, "add")) {
           		struct i2c_adapter *ad;
           		struct i2c_board_info info;
@@ -167,7 +186,7 @@ jobs:
           			strscpy(info.type, "rmi4_i2c", sizeof(info.type));
           			info.addr = (u16)b;
           			cl = i2c_new_client_device(ad, &info);
-          			pr_err("WBT add %d-%02x -> %ld\n", a, b, IS_ERR(cl) ? PTR_ERR(cl) : 0L);
+          			out("WBT add %d-%02x -> %ld\n", a, b, IS_ERR(cl) ? PTR_ERR(cl) : 0L);
           			i2c_put_adapter(ad);
           		}
           	} else if (!strcmp(cmd, "rst")) {
@@ -175,21 +194,25 @@ jobs:
           		struct i2c_client *tc = np ? of_find_i2c_device_by_node(np) : NULL;
           		struct gpio_desc *r;
           		a = 0; sscanf(buf, "%*s %d", &a);
-          		if (!tc) { pr_err("WBT rst no client\n"); if (np) of_node_put(np); return n; }
+          		if (!tc) { out("WBT rst no client\n"); if (np) of_node_put(np); return n; }
           		r = gpiod_get_optional(&tc->dev, "reset", GPIOD_OUT_LOW);
-          		if (IS_ERR_OR_NULL(r)) { pr_err("WBT rst err %ld\n", r ? PTR_ERR(r) : -1L); }
-          		else { gpiod_set_value_cansleep(r, a); pr_err("WBT rst=%d done\n", a); }
+          		if (IS_ERR_OR_NULL(r)) { out("WBT rst err %ld\n", r ? PTR_ERR(r) : -1L); }
+          		else { gpiod_set_value_cansleep(r, a); out("WBT rst=%d done\n", a); }
           		of_node_put(np);
           	} else {
-          		pr_err("WBT unknown '%s'\n", cmd);
+          		out("WBT unknown '%s'\n", cmd);
           	}
           	return n;
           }
-          static const struct proc_ops wbctl_pops = { .proc_write = wbctl_write };
+          static ssize_t wbctl_read(struct file *f, char __user *ub, size_t n, loff_t *o)
+          {
+          	return simple_read_from_buffer(ub, n, o, g_out, g_len);
+          }
+          static const struct proc_ops wbctl_pops = { .proc_write = wbctl_write, .proc_read = wbctl_read };
           static int __init wbctl_init(void)
           {
-          	proc_create("wbctl", 0222, NULL, &wbctl_pops);
-          	pr_err("WBT ready\n");
+          	proc_create("wbctl", 0666, NULL, &wbctl_pops);
+          	out("WBT ready\n");
           	return 0;
           }
           late_initcall(wbctl_init);
