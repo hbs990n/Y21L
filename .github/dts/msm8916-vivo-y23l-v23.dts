@@ -58,6 +58,13 @@
 		regulator-min-microvolt = <1800000>;
 		regulator-max-microvolt = <1800000>;
 	};
+	/* 为 allon 扫描补 label（节点已存在，仅补 label，不改变启动时已配置的电压） */
+	pm8916_l1: l1 { };
+	pm8916_l4: l4 { };
+	pm8916_l10: l10 { };
+	pm8916_l14: l14 { };
+	pm8916_l15: l15 { };
+	pm8916_l18: l18 { };
 };
 
 &blsp_i2c5 {
@@ -73,6 +80,24 @@
 		vdd-supply = <&pm8916_l16>;
 		vio-supply = <&pm8916_l6>;
 		dummy17-supply = <&pm8916_l17>;
+		/* allon 扫描用：rg1..rg18 对应 PM8916 各 LDO（无 l3） */
+		rg1-supply = <&pm8916_l1>;
+		rg2-supply = <&pm8916_l2>;
+		rg4-supply = <&pm8916_l4>;
+		rg5-supply = <&pm8916_l5>;
+		rg6-supply = <&pm8916_l6>;
+		rg7-supply = <&pm8916_l7>;
+		rg8-supply = <&pm8916_l8>;
+		rg9-supply = <&pm8916_l9>;
+		rg10-supply = <&pm8916_l10>;
+		rg11-supply = <&pm8916_l11>;
+		rg12-supply = <&pm8916_l12>;
+		rg13-supply = <&pm8916_l13>;
+		rg14-supply = <&pm8916_l14>;
+		rg15-supply = <&pm8916_l15>;
+		rg16-supply = <&pm8916_l16>;
+		rg17-supply = <&pm8916_l17>;
+		rg18-supply = <&pm8916_l18>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&ts_int_default &ts_reset_default>;
 	};
