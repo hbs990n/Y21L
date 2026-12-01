@@ -103,9 +103,14 @@
 	};
 };
 
+/* 为在线 scanall 打开其余 i2c 控制器（用路径引用，避免依赖 label） */
+&{/soc@0/i2c@78b5000} { status = "okay"; };
+&{/soc@0/i2c@78b7000} { status = "okay"; };
+&{/soc@0/i2c@78b8000} { status = "okay"; };
+&{/soc@0/i2c@78ba000} { status = "okay"; };
+
 &blsp_i2c2 {
 	status = "okay";
-
 	accelerometer@18 {
 		compatible = "st,lis3dh-accel";
 		reg = <0x18>;
