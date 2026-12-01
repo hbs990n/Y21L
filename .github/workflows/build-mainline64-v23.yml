@@ -120,7 +120,7 @@ jobs:
           	struct gpio_desc *rst;
           	int i, ret;
 
-          	np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@20");
+          	np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@70");
           	if (!np) { seq_puts(m, "WB20 no touch node\n"); return 0; }
           	tc = of_find_i2c_device_by_node(np);
           	if (!tc) { seq_puts(m, "WB20 no i2c client\n"); of_node_put(np); return 0; }
@@ -174,6 +174,7 @@ jobs:
           		}
           		seq_putc(m, '\n');
           	}
+          	wb20_xfer(m, tc->adapter, 0x70, "syna70");
           	wb20_xfer(m, tc->adapter, 0x20, "syna");
           	wb20_xfer(m, tc->adapter, 0x14, "goodix");
           	of_node_put(np);
