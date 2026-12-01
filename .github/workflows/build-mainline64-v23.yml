@@ -89,6 +89,7 @@ jobs:
           #include <linux/delay.h>
           #include <linux/proc_fs.h>
           #include <linux/seq_file.h>
+          #include <linux/gpio/consumer.h>
           #include <linux/regulator/consumer.h>
           #include <linux/sched.h>
 
@@ -108,6 +109,7 @@ jobs:
           	struct device_node *np;
           	struct i2c_client *tc;
           	struct regulator *vdd, *vio;
+          	struct gpio_desc *rst;
           	int i, ret;
 
           	np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@20");
@@ -128,6 +130,16 @@ jobs:
           	if (!IS_ERR(vio)) {
           		ret = regulator_enable(vio);
           		seq_printf(m, "WB20 vio en=%d %d\n", ret, ret ? 0 : regulator_get_voltage(vio));
+          	}
+          	msleep(60);
+          	rst = gpiod_get_optional(&tc->dev, "reset", GPIOD_OUT_LOW);
+          	seq_printf(m, "WB20 rst=%ld\n", IS_ERR(rst) ? PTR_ERR(rst) : (rst ? 1L : 0L));
+          	if (!IS_ERR_OR_NULL(rst)) {
+          		gpiod_set_value_cansleep(rst, 1);
+          		msleep(20);
+          		gpiod_set_value_cansleep(rst, 0);
+          		msleep(200);
+          		gpiod_put(rst);
           	}
           	for (i = 0; i < 3; i++) {
           		wb20_xfer(m, tc->adapter, 0x20, "syna");
