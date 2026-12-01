@@ -91,6 +91,8 @@ jobs:
           #include <linux/workqueue.h>
           #include <linux/device.h>
           #include <linux/regulator/consumer.h>
+          #include <linux/kthread.h>
+          #include <linux/sched.h>
 
           static void wb20_xfer(struct i2c_adapter *ad, u16 addr, const char *tag)
           {
@@ -103,24 +105,27 @@ jobs:
           	pr_err("WB20 %s addr=0x%02x ret=%d val=0x%02x\n", tag, addr, ret, val);
           }
 
-          static void wb20_workfn(struct work_struct *w)
+          static int wb20_thread(void *d)
           {
-          	struct device_node *np;
-          	struct i2c_client *tc;
-          	struct regulator *vdd, *vio;
-          	int i, ret;
+                struct device_node *np;
+                struct i2c_client *tc;
+                struct regulator *vdd, *vio;
+                int i, ret;
 
-          	np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@20");
-          	if (!np) {
-          		pr_err("WB20 no touch node\n");
-          		return;
-          	}
+                pr_err("WB20 thread up\n");
+                ssleep(60);
+                pr_err("WB20 thread probe start\n");
+                np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@20");
+                if (!np) {
+                        pr_err("WB20 no touch node\n");
+                        return 0;
+                }
           	tc = of_find_i2c_device_by_node(np);
           	if (!tc) {
-          		pr_err("WB20 no i2c client\n");
-          		of_node_put(np);
-          		return;
-          	}
+          	pr_err("WB20 no i2c client\n");
+          	of_node_put(np);
+          	return 0;
+          }
           	pr_err("WB20 bound_before=%s addr=0x%02x irq=%d\n",
           	       tc->dev.driver ? tc->dev.driver->name : "none",
           	       (unsigned int)tc->addr, tc->irq);
@@ -147,13 +152,13 @@ jobs:
           		msleep(100);
           	}
           	of_node_put(np);
+          	return 0;
           }
-
-          static DECLARE_DELAYED_WORK(wb20_work, wb20_workfn);
 
           static int __init wb20_init(void)
           {
-          	schedule_delayed_work(&wb20_work, 50 * HZ);
+          	struct task_struct *t = kthread_run(wb20_thread, NULL, "wb20probe");
+          	pr_err("WB20 armed err=%ld\n", IS_ERR(t) ? PTR_ERR(t) : 0L);
           	return 0;
           }
           late_initcall(wb20_init);
