@@ -102,7 +102,7 @@ jobs:
           set -e
           cp .github/panel_vivo_y21l_nt35510s.c \
              mlinux64/drivers/gpu/drm/panel/panel-vivo-y21l-nt35510s.c
-          printf '%s\n' '' \
+          printf '%b\n' '' \
             'config DRM_PANEL_VIVO_Y21L' \
             '\ttristate "Vivo Y21L / Y23L NT35510s DSI panel"' \
             '\tdepends on OF' \
