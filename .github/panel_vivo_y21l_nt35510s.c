@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * vivo Y21L (PD1419) 面板驱动：Novatek NT35510s FW VGA command mode DSI
+ *
+ * 由原厂 DTB 节点 qcom,mdss_dsi_nt35510s_fwvga_cmd 直接翻译：
+ *   480x854@60Hz, RGB888, 2 lane, dsi_cmd_mode
+ * htotal=702 vtotal=892 pclk=37571040
+ *
+ * 参数来源：/mnt/p3/SO/PJ/y23l/boot_extract/dts_dec/e000_pce_v1_s0.dtb.dts
+ */
+
+#include <linux/delay.h>
+#include <linux/gpio/consumer.h>
+#include <linux/mod_devicetable.h>
+#include <linux/module.h>
+#include <linux/regulator/consumer.h>
+
+#include <drm/drm_mipi_dsi.h>
+#include <drm/drm_modes.h>
+#include <drm/drm_panel.h>
+#include <drm/drm_probe_helper.h>
+
+struct vivo_y21l {
+	struct drm_panel panel;
+	struct mipi_dsi_device *dsi;
+	struct regulator *vdd;
+	struct regulator *vddio;
+	struct gpio_desc *reset_gpio;
+	bool prepared;
+};
+
+static inline struct vivo_y21l *to_vivo_y21l(struct drm_panel *panel)
+{
+	return container_of_const(panel, struct vivo_y21l, panel);
+}
+
+static void vivo_y21l_reset(struct vivo_y21l *ctx)
+{
+	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+	usleep_range(20000, 21000);
+	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
+	usleep_range(20000, 21000);
+	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+	usleep_range(20000, 21000);
+}
+
+static int vivo_y21l_on(struct vivo_y21l *ctx)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+
+	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xff, 0xaa, 0x55, 0xa5, 0x80);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x6f, 0x02);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf2, 0x08);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0x6f, 0x07);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf7, 0x28);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xff, 0xaa, 0x55, 0xa5, 0x00);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x01);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb6, 0x34, 0x44, 0x44);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x0f, 0x0f);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb7, 0x24, 0x34, 0x34);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb1, 0x00, 0x0f, 0x0f);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb8, 0x05, 0x34, 0x34);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xbf, 0x00);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb2, 0x03, 0x00, 0x00);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb9, 0x24, 0x34, 0x34);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb3, 0x05, 0x05, 0x05);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xba, 0x14, 0x14, 0x14);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb5, 0x0c, 0x08, 0x08);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xbc, 0x00, 0x60, 0x00);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xbd, 0x00, 0x60, 0x00);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xbe, 0x00);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xd1, 0x00, 0x69, 0x00, 0x8b, 0x00, 0xb2, 0x00, 0xd5, 0x00, 0xe7, 0x01, 0x07, 0x01, 0x20, 0x01, 0x4f, 0x01, 0x77, 0x01, 0xac, 0x01, 0xd8, 0x02, 0x20, 0x02, 0x5a, 0x02, 0x5c, 0x02, 0x90, 0x02, 0xc8, 0x02, 0xeb, 0x03, 0x17, 0x03, 0x32, 0x03, 0x79, 0x03, 0x9c, 0x03, 0xc0, 0x03, 0xd2, 0x03, 0xe4, 0x03, 0xf6, 0x03, 0xff);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xd2, 0x01, 0x5c, 0x01, 0x61, 0x01, 0x69, 0x01, 0x73, 0x01, 0x79, 0x01, 0x86, 0x01, 0x91, 0x01, 0xa9, 0x01, 0xc1, 0x01, 0xe5, 0x02, 0x05, 0x02, 0x3e, 0x02, 0x70, 0x02, 0x72, 0x02, 0xa1, 0x02, 0xd8, 0x02, 0xfb, 0x03, 0x2a, 0x03, 0x49, 0x03, 0x88, 0x03, 0xa7, 0x03, 0xc7, 0x03, 0xd7, 0x03, 0xe7, 0x03, 0xf7, 0x03, 0xff);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xd3, 0x01, 0x30, 0x01, 0x36, 0x01, 0x40, 0x01, 0x4c, 0x01, 0x54, 0x01, 0x63, 0x01, 0x70, 0x01, 0x8c, 0x01, 0xa8, 0x01, 0xd1, 0x01, 0xf5, 0x02, 0x34, 0x02, 0x69, 0x02, 0x6b, 0x02, 0x9c, 0x02, 0xd5, 0x02, 0xfa, 0x03, 0x2e, 0x03, 0x56, 0x03, 0x90, 0x03, 0xad, 0x03, 0xca, 0x03, 0xd9, 0x03, 0xe8, 0x03, 0xf7, 0x03, 0xff);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xd4, 0x00, 0x69, 0x00, 0x8b, 0x00, 0xb2, 0x00, 0xd5, 0x00, 0xe7, 0x01, 0x07, 0x01, 0x20, 0x01, 0x4f, 0x01, 0x77, 0x01, 0xac, 0x01, 0xd8, 0x02, 0x20, 0x02, 0x5a, 0x02, 0x5c, 0x02, 0x90, 0x02, 0xc8, 0x02, 0xeb, 0x03, 0x17, 0x03, 0x32, 0x03, 0x79, 0x03, 0x9c, 0x03, 0xc0, 0x03, 0xd2, 0x03, 0xe4, 0x03, 0xf6, 0x03, 0xff);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xd5, 0x01, 0x5c, 0x01, 0x61, 0x01, 0x69, 0x01, 0x73, 0x01, 0x79, 0x01, 0x86, 0x01, 0x91, 0x01, 0xa9, 0x01, 0xc1, 0x01, 0xe5, 0x02, 0x05, 0x02, 0x3e, 0x02, 0x70, 0x02, 0x72, 0x02, 0xa1, 0x02, 0xd8, 0x02, 0xfb, 0x03, 0x2a, 0x03, 0x49, 0x03, 0x88, 0x03, 0xa7, 0x03, 0xc7, 0x03, 0xd7, 0x03, 0xe7, 0x03, 0xf7, 0x03, 0xff);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xd6, 0x01, 0x30, 0x01, 0x36, 0x01, 0x40, 0x01, 0x4c, 0x01, 0x54, 0x01, 0x63, 0x01, 0x70, 0x01, 0x8c, 0x01, 0xa8, 0x01, 0xd1, 0x01, 0xf5, 0x02, 0x34, 0x02, 0x69, 0x02, 0x6b, 0x02, 0x9c, 0x02, 0xd5, 0x02, 0xfa, 0x03, 0x2e, 0x03, 0x56, 0x03, 0x90, 0x03, 0xad, 0x03, 0xca, 0x03, 0xd9, 0x03, 0xe8, 0x03, 0xf7, 0x03, 0xff);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x00);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb1, 0xec, 0x00);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb5, 0x6b);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb6, 0x05);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb7, 0x00, 0x00);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb8, 0x01, 0x07, 0x07, 0x07);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xbc, 0x00, 0x00, 0x00);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xbd, 0x01, 0x6c, 0x1d, 0x1d, 0x00);
+	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xc9, 0xc0, 0x02, 0x50, 0x90, 0x50);
+	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
+	mipi_dsi_msleep(&dsi_ctx, 120);
+	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
+	mipi_dsi_msleep(&dsi_ctx, 20);
+
+	return dsi_ctx.accum_err;
+}
+
+static int vivo_y21l_off(struct vivo_y21l *ctx)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+
+	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
+	mipi_dsi_msleep(&dsi_ctx, 50);
+	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
+	mipi_dsi_msleep(&dsi_ctx, 120);
+
+	return dsi_ctx.accum_err;
+}
+
+static int vivo_y21l_prepare(struct drm_panel *panel)
+{
+	struct vivo_y21l *ctx = to_vivo_y21l(panel);
+	struct device *dev = &ctx->dsi->dev;
+	int ret;
+
+	if (ctx->prepared)
+		return 0;
+
+	ret = regulator_enable(ctx->vdd);
+	if (ret < 0) {
+		dev_err(dev, "Failed to enable vdd supply: %d\n", ret);
+		return ret;
+	}
+
+	usleep_range(5000, 6000);
+
+	ret = regulator_enable(ctx->vddio);
+	if (ret < 0) {
+		dev_err(dev, "Failed to enable vddio supply: %d\n", ret);
+		regulator_disable(ctx->vdd);
+		return ret;
+	}
+
+	usleep_range(5000, 6000);
+
+	vivo_y21l_reset(ctx);
+
+	ret = vivo_y21l_on(ctx);
+	if (ret < 0) {
+		dev_err(dev, "Failed to initialize panel: %d\n", ret);
+		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+		regulator_disable(ctx->vddio);
+		regulator_disable(ctx->vdd);
+		return ret;
+	}
+
+	ctx->prepared = true;
+
+	return 0;
+}
+
+static int vivo_y21l_unprepare(struct drm_panel *panel)
+{
+	struct vivo_y21l *ctx = to_vivo_y21l(panel);
+
+	if (!ctx->prepared)
+		return 0;
+
+	vivo_y21l_off(ctx);
+	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+	regulator_disable(ctx->vddio);
+	regulator_disable(ctx->vdd);
+	ctx->prepared = false;
+
+	return 0;
+}
+
+static const struct drm_display_mode vivo_y21l_mode;
+
+static int vivo_y21l_get_modes(struct drm_panel *panel,
+			       struct drm_connector *connector)
+{
+	struct drm_display_mode *mode;
+
+	mode = drm_mode_duplicate(connector->dev, &vivo_y21l_mode);
+	if (!mode)
+		return -ENOMEM;
+
+	drm_mode_set_name(mode);
+	mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
+	connector->display_info.width_mm = 62;
+	connector->display_info.height_mm = 110;
+	drm_mode_probed_add(connector, mode);
+
+	return 1;
+}
+
+static const struct drm_panel_funcs vivo_y21l_panel_funcs = {
+	.prepare = vivo_y21l_prepare,
+	.unprepare = vivo_y21l_unprepare,
+	.get_modes = vivo_y21l_get_modes,
+};
+
+static const struct drm_display_mode vivo_y21l_mode = {
+	.clock = 37571,
+	.hdisplay = 480,
+	.hsync_start = 480 + 76,
+	.hsync_end = 480 + 76 + 70,
+	.htotal = 702,
+	.vdisplay = 854,
+	.vsync_start = 854 + 6,
+	.vsync_end = 854 + 6 + 5,
+	.vtotal = 892,
+	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+};
+
+static int vivo_y21l_probe(struct mipi_dsi_device *dsi)
+{
+	struct device *dev = &dsi->dev;
+	struct vivo_y21l *ctx;
+	int ret;
+
+	ctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+
+	ctx->vdd = devm_regulator_get(dev, "vdd");
+	if (IS_ERR(ctx->vdd))
+		return dev_err_probe(dev, PTR_ERR(ctx->vdd), "Failed to get vdd supply\n");
+
+	ctx->vddio = devm_regulator_get(dev, "vddio");
+	if (IS_ERR(ctx->vddio))
+		return dev_err_probe(dev, PTR_ERR(ctx->vddio), "Failed to get vddio supply\n");
+
+	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+	if (IS_ERR(ctx->reset_gpio))
+		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio), "Failed to get reset gpio\n");
+
+	ctx->dsi = dsi;
+	mipi_dsi_set_drvdata(dsi, ctx);
+
+	drm_panel_init(&ctx->panel, dev, &vivo_y21l_panel_funcs,
+		       DRM_MODE_CONNECTOR_DSI);
+	ctx->panel.prepare_prev_first = true;
+
+	ret = drm_panel_of_backlight(&ctx->panel);
+	if (ret)
+		return ret;
+
+	drm_panel_add(&ctx->panel);
+
+	dsi->mode_flags = 0;
+	dsi->format = MIPI_DSI_FMT_RGB888;
+	dsi->lanes = 2;
+
+	ret = mipi_dsi_attach(dsi);
+	if (ret < 0) {
+		drm_panel_remove(&ctx->panel);
+		return dev_err_probe(dev, ret, "Failed to attach to DSI host\n");
+	}
+
+	return 0;
+}
+
+static void vivo_y21l_remove(struct mipi_dsi_device *dsi)
+{
+	struct vivo_y21l *ctx = mipi_dsi_get_drvdata(dsi);
+
+	mipi_dsi_detach(dsi);
+	drm_panel_remove(&ctx->panel);
+}
+
+static const struct of_device_id vivo_y21l_of_match[] = {
+	{ .compatible = "vivo,y21l-nt35510s" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, vivo_y21l_of_match);
+
+static struct mipi_dsi_driver vivo_y21l_driver = {
+	.probe = vivo_y21l_probe,
+	.remove = vivo_y21l_remove,
+	.driver = {
+		.name = "panel-vivo-y21l-nt35510s",
+		.of_match_table = vivo_y21l_of_match,
+	},
+};
+module_mipi_dsi_driver(vivo_y21l_driver);
+
+MODULE_AUTHOR("Y21L mainline port");
+MODULE_DESCRIPTION("Novatek NT35510s FW VGA DSI panel for vivo Y21L");
+MODULE_LICENSE("GPL");
