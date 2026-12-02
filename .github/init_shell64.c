@@ -1,8 +1,17 @@
 /*
- * WB64 debug init (v3, ARM64 port of init_shell.c)
+ * WB64 debug init (v4, ARM64 port of init_shell.c)
  *
  * 与 32 位 init_shell.c 完全同构：给内核一个"活着的调试通道"——
  * USB CDC ACM 串口 + 内置微型 shell，不依赖 busybox / libc。
+ *
+ * v4 修复（2026-12-02）：shell 卡死根因 = PID1 单线程同步执行阻塞式命令。
+ *   1) cat /proc/kmsg 是流式文件，读到缓冲末尾后 read() 阻塞等新日志，
+ *      cat() 的 while(read>0) 永不退出 -> shell 永久卡死。
+ *      修复：cat 用 O_NONBLOCK，读空返回 -EAGAIN 即退出（不丢已缓冲日志）。
+ *   2) w /proc/wbctl x/scan 触发内核 i2c_transfer，NACK 总线上阻塞不返回，
+ *      wfile() 卡死。修复：命令放进子进程，父进程 wait4(WNOHANG) 轮询+超时，
+ *      超时放弃子进程（即使卡在内核 D 态 SIGKILL 无效也不拖死 shell）。
+ *   3) 主循环每次回收僵尸子进程。
  *
  *   1) 挂 devtmpfs / proc / sysfs / devpts
  *   2) 把侦察信息写进 kmsg
@@ -35,14 +44,19 @@
 #define SYS_wait4 260
 #define SYS_clone 220
 #define SYS_set_tid_address 96
+#define SYS_kill 129
 
 #define AT_FDCWD (-100L)
 #define SIGCHLD 17
+#define SIGKILL 9
+#define WNOHANG 1
+#define EAGAIN 11
 
 #define O_RDONLY 0
 #define O_WRONLY 1
 #define O_RDWR 2
 #define O_CREAT 0100
+#define O_NONBLOCK 04000
 
 /* ARM64: syscall number in x8, args in x0..x5 */
 static long sc(long n, long a, long b, long c, long d, long e, long f)
@@ -119,7 +133,10 @@ static long xopen(const char *p, long fl)
 static void cat(const char *p)
 {
 	char b[256];
-	long fd = xopen(p, O_RDONLY);
+	/* v4: O_NONBLOCK —— /proc/kmsg 等流式文件读到缓冲末尾时
+	 * read 返回 -EAGAIN(-11) 而不是永久阻塞等新数据；普通文件行为不变。
+	 * 这样既拿到全部已缓冲日志，又不会占死 PID1 单线程 shell。 */
+	long fd = xopen(p, O_RDONLY | O_NONBLOCK);
 	long n;
 	if (fd < 0) {
 		put("cat: open failed ");
@@ -129,6 +146,8 @@ static void cat(const char *p)
 	}
 	while ((n = sc(SYS_read, fd, (long)b, sizeof(b), 0, 0, 0)) > 0)
 		sc(SYS_write, o_fd > 0 ? o_fd : 1, (long)b, n, 0, 0, 0);
+	if (n == -EAGAIN)
+		put("[cat: stream drained]\r\n");
 	sc(SYS_close, fd, 0, 0, 0, 0, 0);
 }
 
@@ -195,6 +214,49 @@ static void sleep_ms(long ms)
 	ts[0] = ms / 1000;
 	ts[1] = (ms % 1000) * 1000000L;
 	sc(SYS_nanosleep, (long)ts, 0, 0, 0, 0, 0);
+}
+
+/* v4: 可能阻塞的命令（cat 流式文件 / w 触发内核 i2c_transfer）放进子进程，
+ * 父进程只用 WNOHANG 轮询，超时就放弃该子进程、主循环继续。
+ * 关键：即使子进程卡在内核 D 态（i2c NACK，SIGKILL 都无效），
+ *       父 shell 也不会被拖死——这是 shell 卡死的根治手段。 */
+static const char *g_path;
+static char g_val[160];
+
+static void cat_thunk(void) { cat(g_path); }
+static void wfile_thunk(void) { wfile(g_path, g_val); }
+
+static void guarded(void (*fn)(void), long timeout_ms)
+{
+	long pid = sc(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
+	long st = 0;
+	long i;
+	if (pid == 0) {
+		fn();                                /* 子进程：执行命令 */
+		sc(SYS_exit, 0, 0, 0, 0, 0, 0);      /* 绝不返回主循环 */
+	}
+	if (pid < 0) {                           /* clone 失败：退化同步 */
+		fn();
+		return;
+	}
+	/* 父进程：非阻塞轮询，每 20ms 一次 */
+	for (i = 0; i < timeout_ms / 20; i++) {
+		long r = sc(SYS_wait4, pid, (long)&st, WNOHANG, 0, 0, 0);
+		if (r == pid || r < 0)
+			return;                          /* 正常结束 / 出错 */
+		sleep_ms(20);
+	}
+	sc(SYS_kill, pid, SIGKILL, 0, 0, 0, 0);  /* 尽力而为，D 态无效也无妨 */
+	sc(SYS_wait4, pid, (long)&st, WNOHANG, 0, 0, 0);
+	put("[timeout: child abandoned, shell alive]\r\n");
+}
+
+/* 回收已结束的子进程，避免僵尸累积 */
+static void reap(void)
+{
+	long st;
+	while (sc(SYS_wait4, -1, (long)&st, WNOHANG, 0, 0, 0) > 0)
+		;
 }
 
 static int run(const char *path, char **av)
@@ -334,6 +396,7 @@ static void shell(void)
 		cnt = split(line, av, 16);
 		if (cnt == 0)
 			continue;
+		reap();
 		if (!strcmp(av[0], "help")) {
 			help();
 		} else if (!strcmp(av[0], "ls")) {
@@ -341,10 +404,14 @@ static void shell(void)
 		} else if (!strcmp(av[0], "cat")) {
 			if (cnt < 2)
 				put("usage: cat <file>\r\n");
-			else
-				cat(av[1]);
+			else {
+				/* v4: 放进子进程 + 3s 超时。正常文件立刻结束；
+				 * 流式文件（kmsg）靠 O_NONBLOCK 秒退；
+				 * 万一是会阻塞的怪文件，3s 后放弃、shell 继续。 */
+				g_path = av[1];
+				guarded(cat_thunk, 3000);
+			}
 		} else if (!strcmp(av[0], "w")) {
-			char val[128];
 			int i, k = 0;
 			if (cnt < 3) {
 				put("usage: w <path> <value>\r\n");
@@ -352,14 +419,17 @@ static void shell(void)
 			}
 			for (i = 2; i < cnt; i++) {
 				const char *s = av[i];
-				if (i > 2)
-					val[k++] = ' ';
-				while (*s && k < 126)
-					val[k++] = *s++;
+				if (i > 2 && k < 158)
+					g_val[k++] = ' ';
+				while (*s && k < 158)
+					g_val[k++] = *s++;
 			}
-			val[k++] = '\n';
-			val[k] = 0;
-			wfile(av[1], val);
+			g_val[k++] = '\n';
+			g_val[k] = 0;
+			g_path = av[1];
+			/* v4: wbctl x/scan 会在内核 i2c NACK 上阻塞，
+			 * 5s 超时放弃；shell 不再被拖死。 */
+			guarded(wfile_thunk, 5000);
 		} else if (!strcmp(av[0], "mnt")) {
 			long r2;
 			if (cnt < 3) {
@@ -429,7 +499,7 @@ void _start(void)
 	{
 		long k = xopen("/dev/kmsg", O_WRONLY);
 		if (k >= 0) {
-			wr(k, "WB64INIT: v3 entered, waiting for ttyGS0\r\n");
+			wr(k, "WB64INIT: v4 nonblock+guard entered, waiting for ttyGS0\r\n");
 			sc(SYS_close, k, 0, 0, 0, 0, 0);
 		}
 	}
