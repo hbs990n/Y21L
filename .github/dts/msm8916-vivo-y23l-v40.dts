@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+/dts-v1/;
+
+#include "msm8916-pm8916.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/pinctrl/qcom,pmic-mpp.h>
+
+/ {
+	model = "Vivo Y23L (PD1419L)";
+	compatible = "vivo,y23l", "vivo,y21l", "qcom,msm8916";
+	chassis-type = "handset";
+
+	aliases {
+		mmc0 = &sdhc_1; /* eMMC */
+		mmc1 = &sdhc_2; /* SD card */
+		serial0 = &blsp_uart2;
+	};
+
+	chosen {
+		stdout-path = "serial0";
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-0 = <&gpio_keys_default>;
+		pinctrl-names = "default";
+		label = "GPIO Buttons";
+
+		button-volume-up {
+			label = "Volume Up";
+			gpios = <&tlmm 107 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEUP>;
+		};
+	};
+
+	usb_id: usb-id {
+		compatible = "linux,extcon-usb-gpio";
+		id-gpios = <&tlmm 110 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&usb_id_default>;
+		pinctrl-names = "default";
+	};
+
+	/* v40: 背光。原厂 qcom,mdss-dsi-bl-pmic-control-type = "bl_ctrl_pwm"，
+	 * qcom,mdss-dsi-pwm-gpio = <&pm8916_mpps 4 0>（MPP4 输出 LPG 通道 0 的 PWM），
+	 * qcom,mdss-dsi-bl-pmic-pwm-frequency = 0x19 = 25kHz，bank-select = 0（LPG ch0）。
+	 * 背光 IC = TI TPS61163（升压 + PWM 调光），无独立 EN 脚，CTRL 即 PWM 输入。
+	 * 主线用 pwm-backlight + leds-qcom-lpg(pm8916_pwm)，MPP4 用 dtest=1 把 LPG 内部
+	 * 路由到 MPP4 引脚（与 msm8916-longcheer-l8910 一致）。
+	 */
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		pwms = <&pm8916_pwm 0 40000>;	/* 25 kHz */
+		brightness-levels = <0 255>;
+		num-interpolated-steps = <255>;
+		default-brightness-level = <255>;
+	};
+};
+
+/* v23g: 绑定 mainline RMI4 驱动（syna,rmi4-i2c）——真正编进这个内核的触摸驱动。
+ * 决定性排查：build(16) 的 Image64 里只有两套触摸驱动 compatible：
+ *   mainline goodix(gt911/gt9147...，非 gt9xx) 与 mainline RMI4(syna,rmi4-i2c)。
+ *   workflow 用纯净 mainline 内核(msm8916-mainline/linux wip/msm8916/7.0)，
+ *   config enable CONFIG_RMI4_CORE/I2C/F11/F12；Y21L/ 下的 synaptics_dsx 是 vivo 定制树，未编译。
+ * mainline rmi_i2c.c (drivers/input/rmi4/) probe：bulk-get vdd+vio → bulk-enable →
+ *   msleep(syna,startup-delay-ms) → 走 RMI4 探测。compatible="syna,rmi4-i2c"，
+ *   IRQ 用 client->irq(标准 interrupts)，reset 用标准 reset-gpios。
+ * 原厂 e001: i2c@78b9000 上 rmi_i2c@20，vdd_ana=l16、vcc_i2c=l6、reset GPIO12、IRQ13。
+ * v23b~f 实验台穷尽软件手段：l16/l6/l17 全开 + GPIO12 复位 + 延时 + 连读，0x14/0x5d/0x20 全 ENXIO。
+ * 本版让 RMI4 驱动真正 probe，从 dmesg 看它卡在哪一步(供电/探测/读 PDT)。
+ * 保留节点名 touchscreen@20 与 dummy17/rg* 属性，确保 wbtool 实验台路径不失效。
+ */
+/* v35 定版：L16 = 触摸 AVDD，必须是 2.8V。
+ * v34 实测结果（Goodix-TS 4-0014 WBV34 矩阵）：
+ *   avdd=1.8V -> 读 0x8140 ret=-6 NACK，0x5d/0xba 也全 NACK（芯片完全沉默）
+ *   avdd=2.7V/2.8V/2.85V/3.0V/3.3V -> 全部 ret=0 且 id="97"（970_103d）
+ * 根因：v24/v26/v31/v33 一直把 l16 钉死在 1.8V，GT970 内部根本没起来。 */
+&pm8916_rpm_regulators {
+	pm8916_l16: l16 {
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+	};
+	/* 为 allon 扫描补 label（节点已存在，仅补 label，不改变启动时已配置的电压） */
+	pm8916_l1: l1 { };
+	pm8916_l4: l4 { };
+	/* v38: 面板 VDD = L10 2.8V（原厂 mdss_dsi vdd-supply） */
+	pm8916_l10: l10 {
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+	};
+	pm8916_l14: l14 { };
+	pm8916_l15: l15 { };
+	pm8916_l18: l18 { };
+};
+
+/* v24: 绑定主线 goodix 驱动到真正的触摸芯片 GT970 (goodix@0x14)。
+ * 依据 HANDOFF_2026-12-02_vendor_hw_map.md：原厂 sysfs 铁证 5-0014 driver=Goodix-TS，
+ * synaptics@20 是空节点无驱动；此前绑 syna,rmi4-i2c@20 找错了芯片。
+ * 主线 drivers/input/touchscreen/goodix.c 关键约束（wip/msm8916/7.0）：
+ *   - compatible 表有 goodix,gt917s 等；芯片 ID 读 "970" 不在表内时回落 gt9x_chip_data（兜底）
+ *   - supply 名为 "AVDD28" / "VDDIO"
+ *   - GPIO 名为 "irq-gpios" / "reset-gpios"（v21 误写 interrupt-gpios，驱动拿不到、不复位）
+ *   - 有 irq+reset 两个 GPIO 时 reset_controller_at_probe=true，probe 主动拉复位
+ * 原厂参数：addr=0x14, reset=GPIO12, irq=GPIO13, avdd/vdd=L16(1.8V), i2c 上拉=L6(1.8V)
+ */
+&blsp_i2c5 {
+	status = "okay";
+
+	touchscreen@14 {
+		compatible = "goodix,gt917s";
+		reg = <0x14>;
+		/* 主线驱动要 irq-gpios（GOODIX_GPIO_INT_NAME="irq"），不是 interrupt-gpios */
+		irq-gpios = <&tlmm 13 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&tlmm 12 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <13 IRQ_TYPE_EDGE_FALLING>;
+		/* 主线 supply 名 AVDD28/VDDIO；AVDD28=L16 模拟电，VDDIO=L6(I2C 上拉+IO) */
+		AVDD28-supply = <&pm8916_l16>;
+		VDDIO-supply = <&pm8916_l6>;
+		touchscreen-size-x = <480>;
+		touchscreen-size-y = <932>;
+		/* 保留实验台供电属性（wbtool pwr/allon 用） */
+		dummy17-supply = <&pm8916_l17>;
+		rg1-supply = <&pm8916_l1>;
+		rg2-supply = <&pm8916_l2>;
+		rg4-supply = <&pm8916_l4>;
+		rg5-supply = <&pm8916_l5>;
+		rg6-supply = <&pm8916_l6>;
+		rg7-supply = <&pm8916_l7>;
+		rg8-supply = <&pm8916_l8>;
+		rg9-supply = <&pm8916_l9>;
+		rg10-supply = <&pm8916_l10>;
+		rg11-supply = <&pm8916_l11>;
+		rg12-supply = <&pm8916_l12>;
+		rg13-supply = <&pm8916_l13>;
+		rg14-supply = <&pm8916_l14>;
+		rg15-supply = <&pm8916_l15>;
+		rg16-supply = <&pm8916_l16>;
+		rg17-supply = <&pm8916_l17>;
+		rg18-supply = <&pm8916_l18>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&ts_int_default &ts_reset_default>;
+	};
+};
+
+/* 为在线 scanall 打开其余 i2c 控制器（用路径引用，避免依赖 label） */
+&{/soc@0/i2c@78b5000} { status = "okay"; };
+&{/soc@0/i2c@78b7000} { status = "okay"; };
+&{/soc@0/i2c@78b8000} { status = "okay"; };
+&{/soc@0/i2c@78ba000} { status = "okay"; };
+
+&blsp_i2c2 {
+	status = "okay";
+	accelerometer@18 {
+		compatible = "st,lis3dh-accel";
+		reg = <0x18>;
+		interrupts-extended = <&tlmm 21 IRQ_TYPE_EDGE_RISING>;
+		vdd-supply = <&pm8916_l17>;
+		vddio-supply = <&pm8916_l6>;
+		pinctrl-0 = <&accel_int_default>;
+		pinctrl-names = "default";
+		mount-matrix = "-1", "0", "0",
+				"0", "1", "0",
+				"0", "0", "1";
+	};
+
+	magnetormeter@2e {
+		compatible = "yamaha,yas533";
+		reg = <0x2e>;
+		vdd-supply = <&pm8916_l17>;
+		vddio-supply = <&pm8916_l6>;
+	};
+
+	light-sensor@39 {
+		compatible = "amstaos,tmd2772";
+		reg = <0x39>;
+		interrupts-extended = <&tlmm 113 IRQ_TYPE_EDGE_FALLING>;
+		vdd-supply = <&pm8916_l17>;
+		vddio-supply = <&pm8916_l6>;
+		pinctrl-0 = <&light_int_default>;
+		pinctrl-names = "default";
+	};
+};
+
+&blsp_uart2 {
+	status = "okay";
+};
+
+&pm8916_resin {
+	linux,code = <KEY_VOLUMEDOWN>;
+	status = "okay";
+};
+
+&pm8916_rpm_regulators {
+	pm8916_l17: l17 {
+		regulator-min-microvolt = <2850000>;
+		regulator-max-microvolt = <2850000>;
+	};
+};
+
+&sdhc_1 {
+	status = "okay";
+};
+
+&sdhc_2 {
+	non-removable;
+	status = "okay";
+};
+
+&usb {
+	extcon = <&usb_id>, <&usb_id>;
+	status = "okay";
+};
+
+&usb_hs_phy {
+	extcon = <&usb_id>;
+};
+
+&wcnss {
+	status = "okay";
+};
+
+&wcnss_iris {
+	compatible = "qcom,wcn3620";
+};
+
+&wcnss_mem {
+	status = "okay";
+};
+
+&tlmm {
+	accel_int_default: accel-int-default-state {
+		pins = "gpio21";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	gpio_keys_default: gpio-keys-default-state {
+		pins = "gpio107";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	light_int_default: light-int-default-state {
+		pins = "gpio113";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	usb_id_default: usb-id-default-state {
+		pins = "gpio110";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
+	};
+
+	ts_int_default: ts-int-default-state {
+		pins = "gpio13";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	ts_reset_default: ts-reset-default-state {
+		pins = "gpio12";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+/* ===== v38: 显示链路（内核自己点屏，不依赖 LK/Bootloader） =====
+ * 原厂走 continuous splash：LK 里初始化 MDSS/DSI/面板，内核只写 framebuffer。
+ * lk1st 没有显示初始化代码 -> 换引导后全黑（系统本身正常）。
+ * v38 让主线内核自己完成：mdss -> mdp5 -> dsi0 -> dsi-phy-28nm-lp -> panel。
+ */
+&mdss {
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	status = "okay";
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	panel@0 {
+		compatible = "vivo,y21l-nt35510s";
+		reg = <0>;
+
+		vdd-supply = <&pm8916_l10>;	/* 2.8V 面板模拟电 */
+		vddio-supply = <&pm8916_l6>;	/* 1.8V IO */
+		backlight = <&backlight>;
+		/* 原厂 <&msm_gpio 25 0>：flags=0 => 高电平为"释放复位" */
+		reset-gpios = <&tlmm 25 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&panel_reset_default>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	data-lanes = <0 1>;
+	remote-endpoint = <&panel_in>;
+};
+
+&tlmm {
+	panel_reset_default: panel-reset-default-state {
+		pins = "gpio25";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+};
+
+/* v40: 背光 PWM —— LPG ch0 (pm8916_pwm, 0xbc00) 经 MPP4 输出 */
+&pm8916_pwm {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&pm8916_pwm_out>;
+};
+
+&pm8916_mpps {
+	pm8916_pwm_out: mpp4-pwm-state {
+		pins = "mpp4";
+		function = "digital";
+		power-source = <PM8916_MPP_VPH>;
+		qcom,dtest = <1>;
+	};
+};
