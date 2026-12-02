@@ -16,7 +16,8 @@ name: build-mainline64-v38
 #       - DTS v38：okay &mdss/&mdss_dsi0，panel@0 = vivo,y21l-nt35510s，
 #                  vdd=l10(2.8V)/vddio=l6(1.8V)/reset=gpio25(ACTIVE_HIGH)
 #       - 面板驱动：.github/panel_vivo_y21l_nt35510s.c（原厂 38 条 DCS 初始化序列）
-#       - config：CONFIG_DRM_MSM / DRM_MSM_DSI / DRM_PANEL / DRM_FBDEV_EMULATION /
+#       - config：CONFIG_DRM_MSM / DRM_MSM_MDP5 / DRM_MSM_DSI / DSI_28NM_PHY /
+#                 DRM_PANEL / DRM_FBDEV_EMULATION /
 #                 QCOM_IOMMU（mdp5 需要 apps_iommu 做 scanout）
 #     目标：/dev/fb0 出现 -> 写纯色上屏 -> 后续再做 PWM 背光与亮度。
 #
@@ -418,7 +419,9 @@ jobs:
                          --enable CONFIG_DRM_KMS_HELPER \
                          --enable CONFIG_DRM_MIPI_DSI \
                          --enable CONFIG_DRM_MSM \
+                         --enable CONFIG_DRM_MSM_MDP5 \
                          --enable CONFIG_DRM_MSM_DSI \
+                         --enable CONFIG_DRM_MSM_DSI_28NM_PHY \
                          --enable CONFIG_DRM_PANEL \
                          --enable CONFIG_DRM_PANEL_VIVO_Y21L \
                          --enable CONFIG_DRM_FBDEV_EMULATION \
@@ -449,13 +452,15 @@ jobs:
                    CONFIG_USB_GADGET CONFIG_USB_CHIPIDEA CONFIG_USB_CHIPIDEA_UDC \
                    CONFIG_USB_G_SERIAL CONFIG_USB_LIBCOMPOSITE CONFIG_USB_F_ACM \
                    CONFIG_USB_F_SERIAL CONFIG_DRM CONFIG_DRM_MSM \
-                   CONFIG_DRM_MSM_DSI CONFIG_DRM_PANEL CONFIG_DRM_PANEL_VIVO_Y21L \
+                   CONFIG_DRM_MSM_MDP5 CONFIG_DRM_MSM_DSI CONFIG_DRM_MSM_DSI_28NM_PHY \
+                   CONFIG_DRM_PANEL CONFIG_DRM_PANEL_VIVO_Y21L \
                    CONFIG_DRM_FBDEV_EMULATION CONFIG_QCOM_IOMMU; do
             grep -E "^$k=" .config || echo "[warn] $k 未生效"
           done
           # rmi4 关键项必须为 =y，否则触控不编译进去
           for k in CONFIG_RMI4_CORE CONFIG_RMI4_I2C CONFIG_RMI4_F11 CONFIG_RMI4_F12 \
-                   CONFIG_DRM_MSM CONFIG_DRM_MSM_DSI CONFIG_DRM_PANEL_VIVO_Y21L \
+                   CONFIG_DRM_MSM CONFIG_DRM_MSM_MDP5 CONFIG_DRM_MSM_DSI \
+                   CONFIG_DRM_MSM_DSI_28NM_PHY CONFIG_DRM_PANEL_VIVO_Y21L \
                    CONFIG_DRM_FBDEV_EMULATION CONFIG_QCOM_IOMMU \
                    CONFIG_IOMMU_IO_PGTABLE_LPAE; do
             grep -q "^$k=y" .config || { echo "FATAL: $k 未生效"; exit 1; }
