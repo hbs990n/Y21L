@@ -43,16 +43,18 @@
 	};
 };
 
-/* v23f: 让真正编译进内核的驱动 Synaptics DSX v21 接管触摸。
- * 关键更正：v23 workflow 注释说"启用主线 rmi4-i2c"，但实际 v23 config 编进去的是
- *   CONFIG_TOUCHSCREEN_SYNAPTICS_DSX_v21=y，其 i2c 驱动 compatible="synaptics,dsx"
- *   (drivers/input/touchscreen/synaptics_dsx/synaptics_dsx_i2c.c:485)。
- *   之前用 "vivo,tp-probe"(实验台) / "goodix,gt9xx"(驱动未编译) 都没绑到实际驱动 → probe 从不发生。
- * 原厂 e001 DTS：i2c@78b9000 上 rmi_i2c@20，供电 vdd_ana=l16/vcc_i2c=l6，
- *   复位 synaptics,reset-gpio=<&tlmm 12 0>，IRQ 13，属性名逐项对齐 DSX 驱动解析。
- * v23b~e 实验台已穷尽软件手段：l16/l6/l17 全开 + GPIO12 复位 + 延时 + 连读，
- *   0x14/0x5d/0x20 全部 ENXIO(-6)。本版让 DSX 驱动按自己时序 probe，dmesg 看卡点。
- * 保留节点名 touchscreen@20 与 vio/dummy17/rg* 属性，确保 wbtool 实验台路径不失效。
+/* v23g: 绑定 mainline RMI4 驱动（syna,rmi4-i2c）——真正编进这个内核的触摸驱动。
+ * 决定性排查：build(16) 的 Image64 里只有两套触摸驱动 compatible：
+ *   mainline goodix(gt911/gt9147...，非 gt9xx) 与 mainline RMI4(syna,rmi4-i2c)。
+ *   workflow 用纯净 mainline 内核(msm8916-mainline/linux wip/msm8916/7.0)，
+ *   config enable CONFIG_RMI4_CORE/I2C/F11/F12；Y21L/ 下的 synaptics_dsx 是 vivo 定制树，未编译。
+ * mainline rmi_i2c.c (drivers/input/rmi4/) probe：bulk-get vdd+vio → bulk-enable →
+ *   msleep(syna,startup-delay-ms) → 走 RMI4 探测。compatible="syna,rmi4-i2c"，
+ *   IRQ 用 client->irq(标准 interrupts)，reset 用标准 reset-gpios。
+ * 原厂 e001: i2c@78b9000 上 rmi_i2c@20，vdd_ana=l16、vcc_i2c=l6、reset GPIO12、IRQ13。
+ * v23b~f 实验台穷尽软件手段：l16/l6/l17 全开 + GPIO12 复位 + 延时 + 连读，0x14/0x5d/0x20 全 ENXIO。
+ * 本版让 RMI4 驱动真正 probe，从 dmesg 看它卡在哪一步(供电/探测/读 PDT)。
+ * 保留节点名 touchscreen@20 与 dummy17/rg* 属性，确保 wbtool 实验台路径不失效。
  */
 /* L16 供电：主线 dtsi 没有 pm8916_l16 label，仿照 Y21L 里 l17 的写法自定义 */
 &pm8916_rpm_regulators {
@@ -73,22 +75,17 @@
 	status = "okay";
 
 	touchscreen@20 {
-		compatible = "synaptics,dsx";
+		compatible = "syna,rmi4-i2c";
 		reg = <0x20>;
 		interrupt-parent = <&tlmm>;
 		interrupts = <13 IRQ_TYPE_EDGE_FALLING>;
-		/* DSX 驱动解析的属性名（synaptics_dsx_i2c.c:338-340），与原厂 e001 一致 */
-		synaptics,reset-gpio = <&tlmm 12 0>;
-		synaptics,irq-gpio = <&tlmm 13 0>;
-		synaptics,reset-delay-ms = <100>;
-		synaptics,x-flip;
-		synaptics,y-flip;
-		/* 原厂 e001: vdd_ana=l16, vcc_i2c=l6 */
-		vdd_ana-supply = <&pm8916_l16>;
-		vcc_i2c-supply = <&pm8916_l6>;
-		/* 保留实验台供电属性 */
+		/* mainline rmi_i2c.c: 标准 reset-gpios + client->irq + vdd/vio bulk supply */
+		reset-gpios = <&tlmm 12 GPIO_ACTIVE_HIGH>;
+		syna,startup-delay-ms = <100>;
+		/* 原厂 e001: vdd_ana=l16(→vdd), vcc_i2c=l6(→vio) */
 		vdd-supply = <&pm8916_l16>;
 		vio-supply = <&pm8916_l6>;
+		/* 保留实验台供电属性 */
 		dummy17-supply = <&pm8916_l17>;
 		/* allon 扫描用：rg1..rg18 对应 PM8916 各 LDO（无 l3） */
 		rg1-supply = <&pm8916_l1>;
