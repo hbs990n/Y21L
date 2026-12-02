@@ -156,7 +156,7 @@ static int vivo_y21l_prepare(struct drm_panel *panel)
 
 	{
 		u8 pm = 0;
-		int r = mipi_dsi_dcs_read(ctx->dsi, MIPI_DCS_GET_POWER_MODE,
+		int r = mipi_dsi_dcs_read(ctx->dsi, 0x0a /* get_power_mode */,
 					  &pm, 1);
 		dev_info(dev, "WB39 dcs read GET_POWER_MODE ret=%d val=%#x\n",
 			 r, pm);
