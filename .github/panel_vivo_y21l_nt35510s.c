@@ -7,6 +7,9 @@
  * htotal=702 vtotal=892 pclk=37571040
  *
  * 参数来源：/mnt/p3/SO/PJ/y23l/boot_extract/dts_dec/e000_pce_v1_s0.dtb.dts
+ *
+ * v39: 改为 video sync-pulse 模式（原厂 dsi_cmd_mode 在主线无 TE 时
+ *      MDP 提交永远等不到 PP_DONE），并加 WB39 探针（电压 + DCS 回读）
  */
 
 #include <linux/delay.h>
@@ -88,6 +91,9 @@ static int vivo_y21l_on(struct vivo_y21l *ctx)
 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xc9, 0xc0, 0x02, 0x50, 0x90, 0x50);
 	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 120);
+	/* v39: video 模式的像素流必须走 HS，初始化命令发完就退出 LPM */
+	mipi_dsi_msleep(&dsi_ctx, 20);
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 20);
 
@@ -143,6 +149,17 @@ static int vivo_y21l_prepare(struct drm_panel *panel)
 		regulator_disable(ctx->vddio);
 		regulator_disable(ctx->vdd);
 		return ret;
+	}
+
+	dev_info(dev, "WB39 prepare ok: vdd=%d vddio=%d\n",
+		 regulator_get_voltage(ctx->vdd), regulator_get_voltage(ctx->vddio));
+
+	{
+		u8 pm = 0;
+		int r = mipi_dsi_dcs_read(ctx->dsi, MIPI_DCS_GET_POWER_MODE,
+					  &pm, 1);
+		dev_info(dev, "WB39 dcs read GET_POWER_MODE ret=%d val=%#x\n",
+			 r, pm);
 	}
 
 	ctx->prepared = true;
@@ -240,7 +257,9 @@ static int vivo_y21l_probe(struct mipi_dsi_device *dsi)
 
 	drm_panel_add(&ctx->panel);
 
-	dsi->mode_flags = 0;
+	/* v39: 原厂是 cmd mode，但主线 msm 的 cmd mode 在无 TE 时提交无法完成
+	 * （flip_done timeout），先按 video sync-pulse 模式跑。 */
+	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_SYNC_PULSE;
 	dsi->format = MIPI_DSI_FMT_RGB888;
 	dsi->lanes = 2;
 
