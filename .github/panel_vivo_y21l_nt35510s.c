@@ -10,8 +10,11 @@
  *
  * v39: 改为 video sync-pulse 模式（原厂 dsi_cmd_mode 在主线无 TE 时
  *      MDP 提交永远等不到 PP_DONE），并加 WB39 探针（电压 + DCS 回读）
+ * v40: 接入 pwm-backlight（pm8916 LPG ch0 -> MPP4 -> TPS61163），
+ *      .enable/.disable 显式开关背光，并打印 WB40 背光探针。
  */
 
+#include <linux/backlight.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/mod_devicetable.h>
@@ -185,6 +188,39 @@ static int vivo_y21l_unprepare(struct drm_panel *panel)
 
 static const struct drm_display_mode vivo_y21l_mode;
 
+/* v40: 显式开关背光（不依赖 drm_panel 核心的自动开关） */
+static int vivo_y21l_enable(struct drm_panel *panel)
+{
+	struct vivo_y21l *ctx = to_vivo_y21l(panel);
+	struct backlight_device *bd = ctx->panel.backlight;
+	int ret = 0;
+
+	if (!bd) {
+		dev_warn(&ctx->dsi->dev, "WB40 backlight MISSING (dts 没连上)\n");
+		return 0;
+	}
+
+	bd->props.brightness = bd->props.max_brightness;
+	ret = backlight_update_status(bd);
+	dev_info(&ctx->dsi->dev, "WB40 backlight on: max=%d bright=%d ret=%d\n",
+		 bd->props.max_brightness, bd->props.brightness, ret);
+
+	return 0;
+}
+
+static int vivo_y21l_disable(struct drm_panel *panel)
+{
+	struct vivo_y21l *ctx = to_vivo_y21l(panel);
+	struct backlight_device *bd = ctx->panel.backlight;
+
+	if (bd) {
+		bd->props.brightness = 0;
+		backlight_update_status(bd);
+	}
+
+	return 0;
+}
+
 static int vivo_y21l_get_modes(struct drm_panel *panel,
 			       struct drm_connector *connector)
 {
@@ -206,6 +242,8 @@ static int vivo_y21l_get_modes(struct drm_panel *panel,
 static const struct drm_panel_funcs vivo_y21l_panel_funcs = {
 	.prepare = vivo_y21l_prepare,
 	.unprepare = vivo_y21l_unprepare,
+	.enable = vivo_y21l_enable,
+	.disable = vivo_y21l_disable,
 	.get_modes = vivo_y21l_get_modes,
 };
 
@@ -254,6 +292,9 @@ static int vivo_y21l_probe(struct mipi_dsi_device *dsi)
 	ret = drm_panel_of_backlight(&ctx->panel);
 	if (ret)
 		return ret;
+
+	dev_info(dev, "WB40 panel.backlight=%p%s\n", ctx->panel.backlight,
+		 ctx->panel.backlight ? "" : " (NONE!)");
 
 	drm_panel_add(&ctx->panel);
 
