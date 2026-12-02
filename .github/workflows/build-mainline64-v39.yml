@@ -1,0 +1,566 @@
+name: build-mainline64-v39
+
+# v26 = v25 证伪后的方案 A'：
+#   v24: probe 0.44s 读 ID 得 -6（2x20ms 重试）
+#   v25: 30x50ms 重试共 1.6s，30 次全 -6 -> 排除"上电等待不足"
+#   ★ v35 = 触摸定版（根因已实证，见 v34）：
+#     Goodix-TS 4-0014 WBV34 矩阵，AVDD(L16) = 1.8V 时读 0x8140 -> -6 NACK，
+#     0x5d/0xba 也全 NACK（芯片完全沉默）；切到 2.7/2.8/2.85/3.0/3.3V
+#     全部 ret=0、id="97"（970_103d），随后 probe 成功、event3 注册、IRQ39 计数在涨。
+#     => GT970 的 AVDD 必须 2.8V，v24~v33 一直钉死 1.8V 是全部 NACK 的唯一根因。
+#   v35 改动: pm8916_l16 = 2.8V 固定；goodix 用主线原生 reset；不再打诊断探针。
+#   ★ v39 = 显示链路第二次尝试（v38 已让 DRM 起来、/dev/fb0 出现，但 MDP 提交全部超时）。
+#     v38 实测：mdss/mdp5/dsi/phy 全部 probe 成功，DSI PLL 锁定（无 "PLL lock failed"），
+#     fb0 注册、fbcon 接管；但每次 atomic commit 都 flip_done timed out / PP_DONE 不来，
+#     说明 cmd mode 下 MDP 等不到 DSI 送帧完成。
+#     v39 改动：面板驱动改用 video + sync-pulse 模式（原厂是 dsi_cmd_mode），
+#     初始化命令期间保持 LPM、发完退出 LPM 让像素流走 HS；
+#     另加 WB39 探针（vdd/vddio 电压 + DCS GET_POWER_MODE 回读）。
+#
+#   ★ v38 = 显示链路 bring-up（触摸/按键沿用 v37）。
+#     背景：原厂走 continuous splash —— 显示由 LK 初始化，内核只写 framebuffer。
+#     lk1st 没有显示初始化代码，所以换引导后原厂 boot+系统也全黑（系统本身正常）。
+#     v39 让主线内核自己点屏：mdss -> mdp5 -> dsi0 -> dsi-phy-28nm-lp -> panel。
+#       - DTS v39（同 v38）：okay &mdss/&mdss_dsi0，panel@0 = vivo,y21l-nt35510s，
+#                  vdd=l10(2.8V)/vddio=l6(1.8V)/reset=gpio25(ACTIVE_HIGH)
+#       - 面板驱动：.github/panel_vivo_y21l_nt35510s.c（原厂 38 条 DCS 初始化序列）
+#       - config：CONFIG_DRM_MSM / DRM_MSM_MDP5 / DRM_MSM_DSI / DSI_28NM_PHY /
+#                 DRM_PANEL / DRM_FBDEV_EMULATION /
+#                 QCOM_IOMMU（mdp5 需要 apps_iommu 做 scanout）
+#     目标：/dev/fb0 出现 -> 写纯色上屏 -> 后续再做 PWM 背光与亮度。
+#
+# v23：触控定性 + 上主线 Synaptics RMI4 驱动。
+# v22 结论：goodix@0x14 无芯片（kmsg ENXIO -6），且 DDR 0x9f0005e0 裸读探针返回值不可靠
+#   （client->addr 写成 0x34，i2c_transfer 返回值非 errno），放弃裸读 DDR 探针。
+# 原厂 e000 DTB 的 blsp_i2c5 上还有 synaptics RMI4 @0x20（102/148 原厂 DTB 均带），
+#   故 v23：去掉 goodix@14 与 I2C 裸读探针，DTS 只挂 synaptics@20，启用主线 rmi4-i2c，
+#   让驱动自己去读 PDT 绑定，kmsg 里直接看 rmi4 probe 是否成功。
+#
+# 64 位专用构建工作流（基于 v22）。完全独立 ccache/源码缓存 key。
+# 关键约定（见项目根 AGENTS.md）：
+#   - 缓存"干净的原始内核树"，每个 run 用 git clone --local --shared 秒级克隆。
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout（只为了拿 .github 下的脚本）
+        uses: actions/checkout@v4
+
+      - name: 安装编译依赖（64 位 ARM64 工具链）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev libncurses-dev \
+            gcc-aarch64-linux-gnu cpio device-tree-compiler busybox-static xz-utils git ccache
+
+      - name: 恢复 ccache 缓存（64 位独立 key）
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-mainline64-${{ github.run_id }}
+          restore-keys: |
+            ccache-mainline64-
+
+      - name: 恢复内核源码缓存（64 位独立 key，干净的原始树）
+        id: cache-src
+        uses: actions/cache@v4
+        with:
+          path: mlinux64-src-cache
+          key: mlinux64-src-wip-msm8916-7.0-v1
+
+      - name: 首次拉取内核源码到缓存目录（仅 cache miss 时执行）
+        if: steps.cache-src.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch wip/msm8916/7.0 \
+            https://github.com/msm8916-mainline/linux.git mlinux64-src-cache
+          git -C mlinux64-src-cache log -1 --oneline
+
+      - name: 从本地缓存克隆干净源码到工作目录（秒级）
+        run: |
+          if [ ! -d mlinux64-src-cache/.git ]; then
+            echo "缓存无效，回退远程 clone"
+            rm -rf mlinux64-src-cache
+            git clone --depth 1 --branch wip/msm8916/7.0 \
+              https://github.com/msm8916-mainline/linux.git mlinux64-src-cache
+          fi
+          rm -rf mlinux64
+          git clone --local --shared mlinux64-src-cache mlinux64
+          git -C mlinux64 log -1 --oneline
+          echo "本地克隆完成：$(du -sh mlinux64 | cut -f1)"
+
+      - name: 注入 ARM64 早期探针 v18（原样复用，不阻塞启动）
+        run: |
+          python3 .github/earlyprobe64_v18.py mlinux64
+
+      - name: 注入 Y23L 专属 DTS（v39：l16=2.8V + mdss/dsi/panel 显示链路）
+        run: |
+          set -e
+          cp .github/dts/msm8916-vivo-y23l-v39.dts \
+             mlinux64/arch/arm64/boot/dts/qcom/msm8916-vivo-y23l.dts
+          # 加进 Makefile，让 dtbs 目标会编译它
+          grep -q "msm8916-vivo-y23l.dtb" mlinux64/arch/arm64/boot/dts/qcom/Makefile || \
+            echo 'dtb-$(CONFIG_ARCH_QCOM)	+= msm8916-vivo-y23l.dtb' \
+              >> mlinux64/arch/arm64/boot/dts/qcom/Makefile
+          tail -3 mlinux64/arch/arm64/boot/dts/qcom/Makefile
+          echo "Y23L DTS injected (v39 display + goodix keys)"
+
+      - name: v39 安装 NT35510s 面板驱动（msm8916-generator 风格）
+        run: |
+          set -e
+          cp .github/panel_vivo_y21l_nt35510s.c \
+             mlinux64/drivers/gpu/drm/panel/panel-vivo-y21l-nt35510s.c
+          printf '%b\n' '' \
+            'config DRM_PANEL_VIVO_Y21L' \
+            '\ttristate "Vivo Y21L / Y23L NT35510s DSI panel"' \
+            '\tdepends on OF' \
+            '\tdepends on DRM_MIPI_DSI' \
+            '\thelp' \
+            '\t  Say Y here to enable the Novatek NT35510s FW VGA (480x854)' \
+            '\t  DSI panel found in the Vivo Y21L / Y23L smartphone.' \
+            >> mlinux64/drivers/gpu/drm/panel/Kconfig
+          echo 'obj-$(CONFIG_DRM_PANEL_VIVO_Y21L) += panel-vivo-y21l-nt35510s.o' \
+             >> mlinux64/drivers/gpu/drm/panel/Makefile
+          tail -4 mlinux64/drivers/gpu/drm/panel/Makefile
+          grep -q DRM_PANEL_VIVO_Y21L mlinux64/drivers/gpu/drm/panel/Kconfig
+          echo "panel driver installed"
+
+      - name: v37 patch - 底部电容键坐标区映射为 KEY_MENU/HOME/BACK
+        run: |
+          set -e
+          python3 .github/patch_goodix_v37.py mlinux64/drivers/input/touchscreen/goodix.c
+          echo "===== patched wb37_key_from_xy ====="
+          sed -n '/WB37_KEY_Y_MIN/,/^}/p' mlinux64/drivers/input/touchscreen/goodix.c | head -20
+
+      - name: 注入 i2c 直测探针（late_initcall，绕过驱动绑定直接读 0x20/0x14）
+        run: |
+          set -e
+          cat > mlinux64/init/wbtool.c <<'CEOF'
+          #include <linux/module.h>
+          #include <linux/init.h>
+          #include <linux/i2c.h>
+          #include <linux/of.h>
+          #include <linux/err.h>
+          #include <linux/delay.h>
+          #include <linux/proc_fs.h>
+          #include <linux/uaccess.h>
+          #include <linux/string.h>
+          #include <linux/slab.h>
+          #include <linux/kernel.h>
+          #include <linux/printk.h>
+          #include <linux/types.h>
+          #include <linux/device.h>
+          #include <linux/regulator/consumer.h>
+          #include <linux/gpio/driver.h>
+          #include <linux/gpio/consumer.h>
+
+          static char g_out[4096];
+          static int g_len;
+          static struct gpio_desc *g_rst;
+
+          static void out(const char *fmt, ...)
+          {
+          	va_list ap;
+          	int r;
+          	if (g_len > 3800)
+          		return;
+          	va_start(ap, fmt);
+          	r = vsnprintf(g_out + g_len, sizeof(g_out) - g_len, fmt, ap);
+          	va_end(ap);
+          	if (r > 0)
+          		g_len += r;
+          }
+          static int raw_rd(struct i2c_adapter *ad, u16 addr, u8 reg, u8 *val)
+          {
+          	struct i2c_msg m[2] = {
+          		{ .addr = addr, .flags = 0,        .len = 1, .buf = &reg },
+          		{ .addr = addr, .flags = I2C_M_RD, .len = 1, .buf = val },
+          	};
+          	return i2c_transfer(ad, m, 2);
+          }
+          static int raw_wr(struct i2c_adapter *ad, u16 addr, u8 reg, u8 val)
+          {
+          	u8 b[2] = { reg, val };
+          	struct i2c_msg m = { .addr = addr, .flags = 0, .len = 2, .buf = b };
+          	return i2c_transfer(ad, &m, 1);
+          }
+
+          static ssize_t wbctl_write(struct file *f, const char __user *ub, size_t n, loff_t *o)
+          {
+          	char buf[160];
+          	char cmd[24];
+          	int a, b, c, d, i;
+          	g_len = 0;
+          	if (n > 159) n = 159;
+          	if (copy_from_user(buf, ub, n)) return -EFAULT;
+          	buf[n] = '\0';
+          	for (i = 0; i < n; i++) { if (buf[i] == '\n' || buf[i] == '\r') { buf[i] = '\0'; break; } }
+          	if (sscanf(buf, "%23s", cmd) != 1) return n;
+
+          	if (!strcmp(cmd, "pwr")) {
+          		struct device_node *np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@14");
+          		struct i2c_client *tc = np ? of_find_i2c_device_by_node(np) : NULL;
+          		if (tc) {
+          			struct regulator *v;
+          			v = regulator_get(&tc->dev, "vdd");
+          			if (!IS_ERR(v)) { regulator_enable(v); out("WBT l16=%d\n", regulator_get_voltage(v)); }
+          			v = regulator_get(&tc->dev, "vio");
+          			if (!IS_ERR(v)) { regulator_enable(v); out("WBT l6=%d\n", regulator_get_voltage(v)); }
+          			v = regulator_get(&tc->dev, "dummy17");
+          			if (!IS_ERR(v)) { regulator_enable(v); out("WBT l17=%d\n", regulator_get_voltage(v)); }
+          		}
+          		if (np) of_node_put(np);
+          		out("WBT pwr done\n");
+          	} else if (!strcmp(cmd, "tp")) {
+          		/* 一键实验：上电 -> 复位脉冲 -> 扫 i2c5
+          		 * 用法: tp 0=复位释放到低电平, tp 1=释放到高电平 */
+          		struct device_node *np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@14");
+          		struct i2c_client *tc = np ? of_find_i2c_device_by_node(np) : NULL;
+          		struct regulator *v;
+          		struct i2c_adapter *ad;
+          		int lvl = 0, k;
+          		sscanf(buf, "%*s %d", &lvl);
+          		if (!tc) { out("WBT tp no client\n"); if (np) of_node_put(np); return n; }
+          		v = regulator_get(&tc->dev, "vdd");
+          		if (!IS_ERR(v)) { regulator_enable(v); out("WBT vdd=%d\n", regulator_get_voltage(v)); }
+          		v = regulator_get(&tc->dev, "vio");
+          		if (!IS_ERR(v)) { regulator_enable(v); out("WBT vio=%d\n", regulator_get_voltage(v)); }
+          		if (!g_rst) g_rst = gpiod_get_optional(&tc->dev, "reset", GPIOD_OUT_HIGH);
+          		if (IS_ERR_OR_NULL(g_rst)) {
+          			out("WBT tp rst err %ld\n", g_rst ? PTR_ERR(g_rst) : -1L); g_rst = NULL;
+          		} else {
+          			gpiod_set_value_cansleep(g_rst, 1); mdelay(60);
+          			gpiod_set_value_cansleep(g_rst, lvl); mdelay(200);
+          			out("WBT tp release=%d\n", lvl);
+          		}
+          		ad = i2c_get_adapter(1);
+          		if (ad) {
+          			for (k = 1; k < 128; k++) { u8 vv = 0; if (raw_rd(ad, k, 0, &vv) >= 0) out("WBT ack 1-%02x\n", k); }
+          			i2c_put_adapter(ad);
+          		}
+          		out("WBT tp done\n");
+          		of_node_put(np);
+          	} else if (!strcmp(cmd, "scan")) {
+          		struct i2c_adapter *ad;
+          		a = -1; sscanf(buf, "%*s %d", &a);
+          		ad = i2c_get_adapter(a);
+          		if (!ad) { out("WBT scan no adapter %d\n", a); return n; }
+          		for (i = 1; i < 128; i++) { u8 v = 0; if (raw_rd(ad, i, 0, &v) >= 0) out("WBT ack %d-%02x\n", a, i); }
+          		i2c_put_adapter(ad);
+          		out("WBT scan %d done\n", a);
+          	} else if (!strcmp(cmd, "x")) {
+          		struct i2c_adapter *ad;
+          		a = -1; b = 0; c = 0;
+          		sscanf(buf, "%*s %d %i %i", &a, &b, &c);
+          		ad = i2c_get_adapter(a);
+          		if (ad) { u8 v = 0xAA; int r = raw_rd(ad, (u16)b, (u8)c, &v); out("WBT x %d-%02x r%d=%02x\n", a, b, r, v); i2c_put_adapter(ad); }
+          	} else if (!strcmp(cmd, "wr")) {
+          		struct i2c_adapter *ad;
+          		a = -1; b = 0; c = 0; d = 0;
+          		sscanf(buf, "%*s %d %i %i %i", &a, &b, &c, &d);
+          		ad = i2c_get_adapter(a);
+          		if (ad) { int r = raw_wr(ad, (u16)b, (u8)c, (u8)d); out("WBT wr %d-%02x r%d\n", a, b, r); i2c_put_adapter(ad); }
+          	} else if (!strcmp(cmd, "add")) {
+          		struct i2c_adapter *ad;
+          		struct i2c_board_info info;
+          		struct i2c_client *cl;
+          		a = -1; b = 0;
+          		sscanf(buf, "%*s %d %i", &a, &b);
+          		ad = i2c_get_adapter(a);
+          		if (ad) {
+          			memset(&info, 0, sizeof(info));
+          			strscpy(info.type, "Goodix-TS", sizeof(info.type));
+          			info.addr = (u16)b;
+          			cl = i2c_new_client_device(ad, &info);
+          			out("WBT add %d-%02x -> %ld\n", a, b, IS_ERR(cl) ? PTR_ERR(cl) : 0L);
+          			i2c_put_adapter(ad);
+          		}
+          	} else if (!strcmp(cmd, "rst")) {
+          		struct device_node *np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@14");
+          		struct i2c_client *tc = np ? of_find_i2c_device_by_node(np) : NULL;
+          		a = 0; sscanf(buf, "%*s %d", &a);
+          		if (!tc) { out("WBT rst no client\n"); if (np) of_node_put(np); return n; }
+          		if (!g_rst) g_rst = gpiod_get_optional(&tc->dev, "reset", GPIOD_OUT_LOW);
+          		if (IS_ERR_OR_NULL(g_rst)) { out("WBT rst err %ld\n", g_rst ? PTR_ERR(g_rst) : -1L); g_rst = NULL; }
+          		else { gpiod_set_value_cansleep(g_rst, a); out("WBT rst=%d done\n", a); }
+          		of_node_put(np);
+          	} else if (!strcmp(cmd, "allon")) {
+          		/* 一键使能触摸节点声明的全部 rg1..rg18 供电轨（电压用启动时已配置值） */
+          		struct device_node *np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@14");
+          		struct i2c_client *tc = np ? of_find_i2c_device_by_node(np) : NULL;
+          		int q;
+          		if (!tc) { out("WBT allon no client\n"); if (np) of_node_put(np); return n; }
+          		for (q = 1; q <= 18; q++) {
+          			char nm[12]; struct regulator *v; int r;
+          			snprintf(nm, sizeof(nm), "rg%d", q);
+          			v = regulator_get(&tc->dev, nm);
+          			if (IS_ERR(v)) { out("rg%d=%ld\n", q, PTR_ERR(v)); continue; }
+          			r = regulator_enable(v);
+          			out("rg%d en=%d uV=%d\n", q, r, r ? 0 : regulator_get_voltage(v));
+          		}
+          		out("WBT allon done\n");
+          		of_node_put(np);
+          	} else if (!strcmp(cmd, "alloff")) {
+          		struct device_node *np = of_find_node_by_path("/soc@0/i2c@78b9000/touchscreen@14");
+          		struct i2c_client *tc = np ? of_find_i2c_device_by_node(np) : NULL;
+          		int q;
+          		if (!tc) { out("WBT alloff no client\n"); if (np) of_node_put(np); return n; }
+          		for (q = 1; q <= 18; q++) {
+          			char nm[12]; struct regulator *v;
+          			snprintf(nm, sizeof(nm), "rg%d", q);
+          			v = regulator_get(&tc->dev, nm);
+          			if (!IS_ERR(v)) regulator_disable(v);
+          		}
+          		out("WBT alloff done\n");
+          		of_node_put(np);
+          	} else if (!strcmp(cmd, "scanall")) {
+          		/* 扫描所有已注册 i2c 适配器全部地址，定位触摸真实总线 */
+          		int ai;
+          		for (ai = 0; ai < 12; ai++) {
+          			struct i2c_adapter *ad = i2c_get_adapter(ai);
+          			if (!ad) continue;
+          			out("AD%d %s\n", ai, ad->name);
+          			for (i = 1; i < 128; i++) { u8 vv = 0; if (raw_rd(ad, i, 0, &vv) >= 0) out("  ack %d-%02x\n", ai, i); }
+          			i2c_put_adapter(ad);
+          		}
+          		out("WBT scanall done\n");
+          	} else {
+          		out("WBT unknown '%s'\n", cmd);
+          	}
+          	return n;
+          }
+          static ssize_t wbctl_read(struct file *f, char __user *ub, size_t n, loff_t *o)
+          {
+          	return simple_read_from_buffer(ub, n, o, g_out, g_len);
+          }
+          static const struct proc_ops wbctl_pops = { .proc_write = wbctl_write, .proc_read = wbctl_read };
+          static int __init wbctl_init(void)
+          {
+          	proc_create("wbctl", 0666, NULL, &wbctl_pops);
+          	out("WBT ready\n");
+          	return 0;
+          }
+          late_initcall(wbctl_init);
+          CEOF
+          grep -q wbtool mlinux64/init/Makefile || \
+            echo 'obj-y += wbtool.o' >> mlinux64/init/Makefile
+          grep -q wbtool mlinux64/init/Makefile && echo "wbtool injected"
+
+      - name: 校验早期探针锚点（v18 探针完整性）
+        run: |
+          set -e
+          grep -n "WB_MARK0\|WB64P\|WB64_WDT\|WB64_BOOTSEQ" mlinux64/arch/arm64/kernel/head.S
+          grep -n "et_probe\|cntpct_el0" mlinux64/init/main.c | head
+          # 硬校验：12 个 WB64P + 1 个 MARK0 + 1 个 WB64_WDT + 1 个 BOOTSEQ + 14 个 C 探针 + 时间戳
+          N=$(grep -c "WB64P" mlinux64/arch/arm64/kernel/head.S)
+          [ "$N" -eq 12 ] || { echo "FATAL: WB64P marks = $N, expect 12"; exit 1; }
+          grep -q "WB_MARK0" mlinux64/arch/arm64/kernel/head.S || { echo "FATAL: MARK0 missing"; exit 1; }
+          grep -q "WB64_WDT" mlinux64/arch/arm64/kernel/head.S || { echo "FATAL: WB64_WDT missing"; exit 1; }
+          grep -q "WB64_BOOTSEQ" mlinux64/arch/arm64/kernel/head.S || { echo "FATAL: BOOTSEQ missing"; exit 1; }
+          grep -q "0x250\|0x254\|0x258" mlinux64/arch/arm64/kernel/head.S || { echo "FATAL: WDT evidence slots missing"; exit 1; }
+          M=$(grep -c "et_probe(0x" mlinux64/init/main.c)
+          [ "$M" -eq 14 ] || { echo "FATAL: C probes = $M, expect 14"; exit 1; }
+          grep -q "cntpct_el0" mlinux64/init/main.c || { echo "FATAL: CNTPCT timestamp missing"; exit 1; }
+          grep -q WB64_PANIC mlinux64/kernel/panic.c || { echo "FATAL: panic hook missing"; exit 1; }
+          grep -q "0x9f0001e4\|wb64_pcnt" mlinux64/kernel/panic.c || { echo "FATAL: panic timestamp missing"; exit 1; }
+          grep -q WB64_DIE mlinux64/arch/arm64/kernel/traps.c || { echo "FATAL: die hook missing"; exit 1; }
+          grep -q "far_el1" mlinux64/arch/arm64/kernel/traps.c || { echo "FATAL: FAR hook missing"; exit 1; }
+          grep -q "0x9f0001c4\|0x9f0001d0" mlinux64/arch/arm64/kernel/traps.c || { echo "FATAL: FR/LR slots missing"; exit 1; }
+          grep -q WB64_ABORT mlinux64/arch/arm64/mm/fault.c || { echo "FATAL: abort hook missing"; exit 1; }
+          grep -q "do_mem_abort" mlinux64/arch/arm64/mm/fault.c || { echo "FATAL: do_mem_abort missing"; exit 1; }
+          grep -q "0x9f000308\|0x42414254" mlinux64/arch/arm64/mm/fault.c || { echo "FATAL: abort slots missing"; exit 1; }
+          grep -q WB64_KLOG mlinux64/kernel/printk/printk.c || { echo "FATAL: printk hook missing"; exit 1; }
+          grep -q "0x9f000600" mlinux64/kernel/printk/printk.c || { echo "FATAL: klog DDR ring missing"; exit 1; }
+          grep -q "slab_is_available" mlinux64/kernel/printk/printk.c || { echo "FATAL: klog slab guard missing"; exit 1; }
+          grep -q "0x9f000510" mlinux64/kernel/printk/printk.c || { echo "FATAL: KARM slot missing"; exit 1; }
+          grep -q WB64_KRST mlinux64/kernel/reboot.c || { echo "FATAL: kernel_restart hook missing"; exit 1; }
+          grep -q "0x9f000520" mlinux64/kernel/reboot.c || { echo "FATAL: KRST slot missing"; exit 1; }
+          grep -q WB64_KORB mlinux64/kernel/reboot.c || { echo "FATAL: orderly_reboot hook missing"; exit 1; }
+          grep -q WB64_KEMG mlinux64/kernel/reboot.c || { echo "FATAL: emergency_restart hook missing"; exit 1; }
+          grep -q WB64_KPWF mlinux64/kernel/reboot.c || { echo "FATAL: kernel_power_off hook missing"; exit 1; }
+          grep -q WB64_PSMP mlinux64/drivers/power/reset/msm-poweroff.c || { echo "FATAL: do_msm_poweroff hook missing"; exit 1; }
+          grep -q "0x9f000540" mlinux64/drivers/power/reset/msm-poweroff.c || { echo "FATAL: PSMP slot missing"; exit 1; }
+          grep -q "0x9f0001f0" mlinux64/init/main.c || { echo "FATAL: freshness ts missing"; exit 1; }
+          grep -q "WBIC" mlinux64/init/main.c || { echo "FATAL: initcall trace missing"; exit 1; }
+          grep -q "WB64_MARK(0x11)" mlinux64/drivers/tty/serial/msm_serial.c || { echo "FATAL: serial step marks missing"; exit 1; }
+          grep -q "WB64_MARK(0x41)" mlinux64/drivers/tty/serial/msm_serial.c || { echo "FATAL: msm_power marks missing"; exit 1; }
+          grep -q "WB64_MARK(0x61)" mlinux64/drivers/tty/serial/serial_core.c || { echo "FATAL: uart_configure_port marks missing"; exit 1; }
+          grep -q "WB64_MARK(0x70)" mlinux64/drivers/clk/clk.c || { echo "FATAL: clk_enable marks missing"; exit 1; }
+          grep -q WB64_SERR mlinux64/arch/arm64/kernel/traps.c || { echo "FATAL: SError hook missing"; exit 1; }
+          grep -q "0x9f008800UL" mlinux64/drivers/tty/serial/msm_serial.c || { echo "FATAL: step history ring missing"; exit 1; }
+          grep -q WB64_FAULT mlinux64/arch/arm64/mm/fault.c || { echo "FATAL: abort symbolized hook missing"; exit 1; }
+          grep -q "WB64_MARK(0x76)" mlinux64/drivers/opp/core.c || { echo "FATAL: opp marks missing"; exit 1; }
+          grep -q "WB64_MARK(0x72)" mlinux64/drivers/clk/clk.c || { echo "FATAL: clk prepare marks missing"; exit 1; }
+          echo "earlyprobe v18 anchor check OK"
+
+      - name: 配置（console + g_serial + pstore + mmc + fb + goodix）
+        run: |
+          cd mlinux64
+          export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+          make msm8916_defconfig
+          scripts/config --enable CONFIG_BLK_DEV_INITRD \
+                         --enable CONFIG_RD_GZIP \
+                         --enable CONFIG_DEVTMPFS \
+                         --enable CONFIG_DEVTMPFS_MOUNT \
+                         --enable CONFIG_VT \
+                         --enable CONFIG_VT_CONSOLE \
+                         --enable CONFIG_DUMMY_CONSOLE \
+                         --enable CONFIG_FB \
+                         --enable CONFIG_FB_SIMPLE \
+                         --enable CONFIG_FRAMEBUFFER_CONSOLE \
+                         --enable CONFIG_INPUT_EVDEV \
+                         --enable CONFIG_INPUT_TOUCHSCREEN \
+                         --enable CONFIG_TOUCHSCREEN_GOODIX \
+                         --enable CONFIG_RMI4_CORE \
+                         --enable CONFIG_RMI4_I2C \
+                         --enable CONFIG_RMI4_F11 \
+                         --enable CONFIG_RMI4_F12 \
+                         --enable CONFIG_RMI4_F1A \
+                         --enable CONFIG_PSTORE \
+                         --enable CONFIG_PSTORE_RAM \
+                         --enable CONFIG_PSTORE_CONSOLE \
+                         --enable CONFIG_PSTORE_PMSG \
+                         --enable CONFIG_MMC_SDHCI_MSM \
+                         --enable CONFIG_MMC_BLOCK \
+                         --enable CONFIG_DRM \
+                         --enable CONFIG_DRM_KMS_HELPER \
+                         --enable CONFIG_DRM_MIPI_DSI \
+                         --enable CONFIG_DRM_MSM \
+                         --enable CONFIG_DRM_MSM_MDP5 \
+                         --enable CONFIG_DRM_MSM_DSI \
+                         --enable CONFIG_DRM_MSM_DSI_28NM_PHY \
+                         --enable CONFIG_DRM_PANEL \
+                         --enable CONFIG_DRM_PANEL_VIVO_Y21L \
+                         --enable CONFIG_DRM_FBDEV_EMULATION \
+                         --enable CONFIG_IOMMU_SUPPORT \
+                         --enable CONFIG_IOMMU_IO_PGTABLE_LPAE \
+                         --enable CONFIG_QCOM_IOMMU \
+                         --enable CONFIG_BACKLIGHT_CLASS_DEVICE \
+                         --disable CONFIG_SERIAL_EARLYCON \
+                         --enable CONFIG_SERIAL_MSM \
+                         --enable CONFIG_SERIAL_MSM_CONSOLE \
+                         --enable CONFIG_USB_GADGET \
+                         --enable CONFIG_USB_CHIPIDEA \
+                         --enable CONFIG_USB_CHIPIDEA_UDC \
+                         --enable CONFIG_USB_LIBCOMPOSITE \
+                         --enable CONFIG_USB_F_ACM \
+                         --enable CONFIG_USB_F_SERIAL \
+                         --enable CONFIG_USB_G_SERIAL \
+                         --enable CONFIG_DYNAMIC_DEBUG \
+                         --set-val CONFIG_LOG_BUF_SHIFT 19
+          make olddefconfig
+          echo "===== 关键 config 检查 ====="
+          for k in CONFIG_BLK_DEV_INITRD CONFIG_DEVTMPFS CONFIG_VT \
+                   CONFIG_FB CONFIG_FB_SIMPLE CONFIG_FRAMEBUFFER_CONSOLE \
+                   CONFIG_RMI4_CORE CONFIG_RMI4_I2C CONFIG_RMI4_F11 CONFIG_RMI4_F12 \
+                   CONFIG_PSTORE CONFIG_PSTORE_RAM CONFIG_PSTORE_CONSOLE \
+                   CONFIG_MMC_SDHCI_MSM CONFIG_MMC_BLOCK \
+                   CONFIG_SERIAL_MSM CONFIG_SERIAL_MSM_CONSOLE \
+                   CONFIG_USB_GADGET CONFIG_USB_CHIPIDEA CONFIG_USB_CHIPIDEA_UDC \
+                   CONFIG_USB_G_SERIAL CONFIG_USB_LIBCOMPOSITE CONFIG_USB_F_ACM \
+                   CONFIG_USB_F_SERIAL CONFIG_DRM CONFIG_DRM_MSM \
+                   CONFIG_DRM_MSM_MDP5 CONFIG_DRM_MSM_DSI CONFIG_DRM_MSM_DSI_28NM_PHY \
+                   CONFIG_DRM_PANEL CONFIG_DRM_PANEL_VIVO_Y21L \
+                   CONFIG_DRM_FBDEV_EMULATION CONFIG_QCOM_IOMMU; do
+            grep -E "^$k=" .config || echo "[warn] $k 未生效"
+          done
+          # rmi4 关键项必须为 =y，否则触控不编译进去
+          for k in CONFIG_RMI4_CORE CONFIG_RMI4_I2C CONFIG_RMI4_F11 CONFIG_RMI4_F12 \
+                   CONFIG_DRM_MSM CONFIG_DRM_MSM_MDP5 CONFIG_DRM_MSM_DSI \
+                   CONFIG_DRM_MSM_DSI_28NM_PHY CONFIG_DRM_PANEL_VIVO_Y21L \
+                   CONFIG_DRM_FBDEV_EMULATION CONFIG_QCOM_IOMMU \
+                   CONFIG_IOMMU_IO_PGTABLE_LPAE; do
+            grep -q "^$k=y" .config || { echo "FATAL: $k 未生效"; exit 1; }
+          done
+          # Kconfig 依赖会把 CONFIG_SERIAL_EARLYCON 强制打开，--disable 无效；
+          # 但 earlycon 是否激活由 cmdline 的 earlycon= 参数决定（v19 已去掉），故只告警不阻断。
+          grep -q "^# CONFIG_SERIAL_EARLYCON is not set" .config || echo "[info] CONFIG_SERIAL_EARLYCON=y 由依赖强制；cmdline 已去掉 earlycon=，不会激活"
+
+      - name: 编译 Image 与 DTB（严格校验产物）
+        run: |
+          cd mlinux64
+          export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+          export CCACHE_DIR=$HOME/.ccache CCACHE_MAXSIZE=2G
+          ccache -z || true
+          make -j$(nproc) CC="ccache aarch64-linux-gnu-gcc" Image Image.gz dtbs > build.log 2>&1 || true
+          ccache -s || true
+          grep -nE "error:|Error [0-9]|fatal error|No rule to make" build.log > errors.txt || true
+          if [ -s errors.txt ]; then
+            echo "===== 错误汇总（$(wc -l < errors.txt) 行）====="
+            head -80 errors.txt
+            exit 1
+          fi
+          if [ ! -s arch/arm64/boot/Image ]; then
+            echo "FATAL: Image 未生成"
+            tail -60 build.log
+            exit 1
+          fi
+          if [ ! -s arch/arm64/boot/Image.gz ]; then
+            echo "FATAL: Image.gz 未生成"
+            tail -60 build.log
+            exit 1
+          fi
+          if [ ! -s arch/arm64/boot/dts/qcom/msm8916-vivo-y23l.dtb ]; then
+            echo "FATAL: 64 位 vivo DTB 未生成"
+            grep -n "vivo" build.log | tail -20
+            exit 1
+          fi
+          # 确认 rmi4 驱动编进内核
+          grep -q "rmi4" build.log && echo "rmi4 build ok" || echo "[warn] build.log 未出现 rmi4"
+          echo "===== 产物 ====="
+          ls -l arch/arm64/boot/Image arch/arm64/boot/Image.gz arch/arm64/boot/dts/qcom/msm8916-vivo-y23l.dtb
+          file arch/arm64/boot/Image
+
+      - name: 制作 initramfs（ARM64 freestanding shell init）
+        run: |
+          set -e
+          rm -rf irdir64 && mkdir -p irdir64/dev irdir64/proc irdir64/sys irdir64/tmp irdir64/bin irdir64/sbin
+          # init 由本地 NDK aarch64 clang 编译好提交在仓库里（不依赖 runner 交叉工具链）
+          cp .github/init_arm64 irdir64/init
+          chmod 755 irdir64/init
+          python3 - <<'PY'
+          import sys
+          d = open('irdir64/init','rb').read(20)
+          # e_ident: ELF64 = 2, e_machine aarch64 = 0xb7 (小端 0xb7 0x00)
+          if d[:4] != b'\x7fELF' or d[4] != 2 or d[18] != 0xb7:
+              sys.exit('FATAL: irdir64/init 不是 AArch64 ELF64: %r' % d)
+          print('init arch check OK: AArch64 ELF64')
+          PY
+          file irdir64/init
+          (cd irdir64 && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -9) > initramfs64.cpio.gz
+          ls -l initramfs64.cpio.gz
+
+      - name: 打包 64 位 boot.img（Image @0x80200000 + appended DTB）
+        run: |
+          set -e
+          cp mlinux64/arch/arm64/boot/Image ./Image64
+          cp mlinux64/arch/arm64/boot/Image.gz ./Image64.gz
+          cp mlinux64/arch/arm64/boot/dts/qcom/msm8916-vivo-y23l.dtb ./vivo-y23l-64.dtb
+          # 保持 v19 起的 cmdline：去掉 earlycon=..., 只保留普通 console（走 msm_console_setup 会先开 clock）。
+          CM="console=tty0 console=ttyGS0,115200n8 loglevel=8 ignore_loglevel keep_bootcon clk_ignore_unused pd_ignore_unused panic=5 panic_print=0xff deferred_probe_timeout=0 dyndbg=\"file rmi_i2c.c +p\""
+          # 主产物用 gz：boot 分区实测只有 16MB(0x1000000)，未压缩 Image 20MB 刷不进去。
+          python3 .github/mkmainlineboot.py --kernel Image64.gz --ramdisk initramfs64.cpio.gz \
+            --dtb vivo-y23l-64.dtb --append-dtb --cmdline "$CM" --out boot-ml64.img
+          # 未压缩版仅供本地分析（>16MB，不能直接 flash）
+          python3 .github/mkmainlineboot.py --kernel Image64 --ramdisk initramfs64.cpio.gz \
+            --dtb vivo-y23l-64.dtb --append-dtb --cmdline "$CM" --out boot-ml64-raw.img
+          md5sum boot-ml64.img boot-ml64-raw.img
+          SZ=$(stat -c %s boot-ml64.img); [ "$SZ" -le 16777216 ] || { echo "FATAL: boot-ml64.img $SZ > 16MB 分区"; exit 1; }
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mainline64-v39-build
+          path: |
+            Image64
+            Image64.gz
+            vivo-y23l-64.dtb
+            initramfs64.cpio.gz
+            boot-ml64.img
+            boot-ml64-raw.img
+            mlinux64/System.map
+            mlinux64/build.log
+            mlinux64/errors.txt
+          if-no-files-found: warn
