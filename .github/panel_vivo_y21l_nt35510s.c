@@ -31,6 +31,17 @@
  *         控制器自己输出棋盘格（绕过 MDP 像素通路），用于区分
  *         "MDP->DSI 内容通路问题" 与 "PHY/面板问题"。
  *         运行时开关：w /sys/module/<KBUILD_MODNAME>/parameters/tpg 1|0
+ *
+ * v51: v50 首次拿到面板视角数据，暴露出两个硬问题：
+ *      1) 0x29 display on 发晚了：原厂 DTB on-command-state=dsi_lp_mode，
+ *         0x11->120ms->0x29 全在 LP 里发；本驱动 v46 起先清 LPM 再发 0x29。
+ *         v50 实测 RDDPM=0x98（bit2 display on = 0，面板一直是 display off），
+ *         与 vendor/LK 的 0x9C 差这一位。v51 把 0x29 移回 LP 内并立即回读。
+ *      2) DSI 寄存器偏移差 4：6G 主机 probe 时 ctrl_base += cfg->io_offset
+ *         （=4），0x0 是 6G_HW_VERSION、CTRL 在 0x4；本驱动 ioremap 原始基址，
+ *         所以 TPG 等寄存器必须 +4。v50 按 xml 原始偏移读，全部读到 0。
+ *      另加 RDID(0x04) 识别面板 IC，以及 tick0 一次 DSI 控制块整块 dump
+ *      （物理 0x0~0x1f8），用于在设备上直接验证偏移与 video 引擎状态。
  */
 
 #include <linux/backlight.h>
@@ -69,11 +80,14 @@ struct vivo_y21l {
 #define Y21L_DSI_PHYS	0x01a98000u
 #define Y21L_DSI_SIZE	0x1000u
 
-/* v50: DSI 控制器测试图案寄存器（dsi.xml: 0x158/0x160/0x198/0x1a0） */
-#define Y21L_DSI_TPG_CTRL	0x158
-#define Y21L_DSI_TPG_INIT_VAL	0x160
-#define Y21L_DSI_TPG_MAIN_CTRL	0x198
-#define Y21L_DSI_TPG_VIDEO_CFG	0x1a0
+/* v51: msm8916 是 DSI6G，0x0 是 6G_HW_VERSION，其余寄存器整体 +4
+ * （主线 probe 里 ctrl_base += cfg->io_offset 做的就是这个）。
+ * 本驱动 ioremap 的是物理基址，所以直接读写要自己 +4。 */
+#define Y21L_DSI_REG_SHIFT	4
+#define Y21L_DSI_TPG_CTRL	(0x158 + Y21L_DSI_REG_SHIFT)
+#define Y21L_DSI_TPG_INIT_VAL	(0x160 + Y21L_DSI_REG_SHIFT)
+#define Y21L_DSI_TPG_MAIN_CTRL	(0x198 + Y21L_DSI_REG_SHIFT)
+#define Y21L_DSI_TPG_VIDEO_CFG	(0x1a0 + Y21L_DSI_REG_SHIFT)
 
 /* v50: 1 = DSI 控制器输出棋盘格测试图案（绕过 MDP），0 = 正常像素流。
  * 运行时可通过 /sys/module/<KBUILD_MODNAME>/parameters/tpg 切换。 */
@@ -149,11 +163,23 @@ static int vivo_y21l_on(struct vivo_y21l *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xc9, 0xc0, 0x02, 0x50, 0x90, 0x50);
 	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 120);
-	/* v39: video 模式的像素流必须走 HS，初始化命令发完就退出 LPM */
-	mipi_dsi_msleep(&dsi_ctx, 20);
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	/* v51: 原厂 on-command-state = dsi_lp_mode，0x11 -> 120ms -> 0x29 -> 20ms
+	 * 整段都在 LP 里发（LK 生成表同样 0x29 紧跟 0x11）。v46 起把 LPM 提前
+	 * 清掉，v50 实测面板 RDDPM bit2 一直是 0（display off），v51 改回来。 */
 	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 20);
+	{
+		u8 pm = 0, id[3] = { 0 };
+		int rp = mipi_dsi_dcs_read(ctx->dsi, 0x0a, &pm, 1);
+		int ri = mipi_dsi_dcs_read(ctx->dsi, 0x04, id, 3);
+
+		dev_info(&ctx->dsi->dev, "WB51 post-on RDDPM r=%d v=%#x (bit2=%u)\n",
+			 rp, pm, !!(pm & 0x04));
+		dev_info(&ctx->dsi->dev, "WB51 RDID r=%d id=%02x %02x %02x\n",
+			 ri, id[0], id[1], id[2]);
+	}
+	/* 初始化命令发完，视频像素流走 HS */
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	dev_info(&ctx->dsi->dev, "WB40 panel.on: dcs_accum_err=%d mode_flags=0x%lx\n",
 		 dsi_ctx.accum_err, ctx->dsi->mode_flags);
@@ -376,15 +402,42 @@ static void vivo_y21l_dbg_work(struct work_struct *work)
 	rpm = mipi_dsi_dcs_read(ctx->dsi, 0x0a, &pm, 1);
 	rsm = mipi_dsi_dcs_read(ctx->dsi, 0x0e, &dsm, 1);
 	rsdr = mipi_dsi_dcs_read(ctx->dsi, 0x0f, &dsdr, 1);
+	if (tick == 0) {
+		u8 madctl = 0, colmod = 0, dim = 0;
+		int rb = mipi_dsi_dcs_read(ctx->dsi, 0x0b, &madctl, 1);
+		int rc = mipi_dsi_dcs_read(ctx->dsi, 0x0c, &colmod, 1);
+		int rd = mipi_dsi_dcs_read(ctx->dsi, 0x0d, &dim, 1);
+
+		dev_info(dev, "WB51 panel cfg MADCTL r=%d v=%#x COLMOD r=%d v=%#x "
+			 "IMGMODE r=%d v=%#x\n", rb, madctl, rc, colmod, rd, dim);
+	}
 	ctx->dsi->mode_flags = saved;
 
 	/* RDDSDR: bit7 DSI 错 / bit6 D-PHY 错 / bit5 协议错，全 0 = 面板未见链路错误 */
-	dev_info(dev, "WB50 tick=%u RDDPM r=%d v=%#x RDDSM r=%d v=%#x "
+	dev_info(dev, "WB51 tick=%u RDDPM r=%d v=%#x RDDSM r=%d v=%#x "
 		 "RDDSDR r=%d v=%#x tpg=%d\n",
 		 tick, rpm, pm, rsm, dsm, rsdr, dsdr, tpg_enable);
 
 	if (tick == 0) {
 		vivo_y21l_dump(ctx, "a");
+		/* v51: 物理 0x0~0x1f8 整块 dump。主线 ctrl_base 是 ioremap+4，
+		 * 所以这里 CTRL(相对0x0) 应出现在 0x4；用来在设备上直接验证偏移。 */
+		if (ctx->dsi_regs) {
+			int off;
+
+			for (off = 0; off <= 0x1f8; off += 0x20) {
+				dev_info(dev, "WB51 dsi %03x: %08x %08x %08x %08x "
+					 "%08x %08x %08x %08x\n", off,
+					 readl(ctx->dsi_regs + off + 0x00),
+					 readl(ctx->dsi_regs + off + 0x04),
+					 readl(ctx->dsi_regs + off + 0x08),
+					 readl(ctx->dsi_regs + off + 0x0c),
+					 readl(ctx->dsi_regs + off + 0x10),
+					 readl(ctx->dsi_regs + off + 0x14),
+					 readl(ctx->dsi_regs + off + 0x18),
+					 readl(ctx->dsi_regs + off + 0x1c));
+			}
+		}
 		msleep(500);
 		vivo_y21l_dump(ctx, "b");
 	}
@@ -393,14 +446,14 @@ static void vivo_y21l_dbg_work(struct work_struct *work)
 		u32 ctrl;
 
 		if (tpg_enable && !ctx->tpg_on) {
-			dev_info(dev, "WB50 tpg before: ctrl=%#x init=%#x main=%#x vid=%#x\n",
+			dev_info(dev, "WB51 tpg before: ctrl=%#x init=%#x main=%#x vid=%#x\n",
 				 readl(ctx->dsi_regs + Y21L_DSI_TPG_CTRL),
 				 readl(ctx->dsi_regs + Y21L_DSI_TPG_INIT_VAL),
 				 readl(ctx->dsi_regs + Y21L_DSI_TPG_MAIN_CTRL),
 				 readl(ctx->dsi_regs + Y21L_DSI_TPG_VIDEO_CFG));
 			msm_dsi_host_test_pattern_en(ctx->dsi->host);
 			ctx->tpg_on = true;
-			dev_info(dev, "WB50 tpg after: ctrl=%#x init=%#x main=%#x vid=%#x\n",
+			dev_info(dev, "WB51 tpg after: ctrl=%#x init=%#x main=%#x vid=%#x\n",
 				 readl(ctx->dsi_regs + Y21L_DSI_TPG_CTRL),
 				 readl(ctx->dsi_regs + Y21L_DSI_TPG_INIT_VAL),
 				 readl(ctx->dsi_regs + Y21L_DSI_TPG_MAIN_CTRL),
@@ -409,7 +462,7 @@ static void vivo_y21l_dbg_work(struct work_struct *work)
 			ctrl = readl(ctx->dsi_regs + Y21L_DSI_TPG_CTRL);
 			writel(ctrl & ~1u, ctx->dsi_regs + Y21L_DSI_TPG_CTRL);
 			ctx->tpg_on = false;
-			dev_info(dev, "WB50 tpg off: ctrl %#x -> %#x\n", ctrl,
+			dev_info(dev, "WB51 tpg off: ctrl %#x -> %#x\n", ctrl,
 				 readl(ctx->dsi_regs + Y21L_DSI_TPG_CTRL));
 		}
 	}
@@ -432,7 +485,7 @@ static int vivo_y21l_probe(struct mipi_dsi_device *dsi)
 	ctx->dsi_regs = devm_ioremap(dev, Y21L_DSI_PHYS, Y21L_DSI_SIZE);
 	INIT_DELAYED_WORK(&ctx->dbg_work, vivo_y21l_dbg_work);
 	dev_info(dev, "WB49 ioremap mdp=%p dsi=%p\n", ctx->mdp, ctx->dsi_regs);
-	dev_info(dev, "WB50 panel driver v50: tpg knob /sys/module/%s/parameters/tpg\n",
+	dev_info(dev, "WB51 panel driver v51: tpg knob /sys/module/%s/parameters/tpg\n",
 		 KBUILD_MODNAME);
 
 	ctx->vdd = devm_regulator_get(dev, "vdd");
