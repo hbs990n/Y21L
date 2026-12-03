@@ -26,9 +26,11 @@
 #include <linux/backlight.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/io.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/regulator/consumer.h>
+#include <linux/workqueue.h>
 
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
@@ -42,7 +44,16 @@ struct vivo_y21l {
 	struct regulator *vddio;
 	struct gpio_desc *reset_gpio;
 	bool prepared;
+	/* v48: 内核侧寄存器 dump（ioremap，规避 /dev/mem 读 MDSS 挂死） */
+	void __iomem *mdp;
+	void __iomem *dsi_regs;
+	struct delayed_work dbg_work;
 };
+
+#define Y21L_MDP_PHYS	0x01a01000u
+#define Y21L_MDP_SIZE	0x89000u
+#define Y21L_DSI_PHYS	0x01a98000u
+#define Y21L_DSI_SIZE	0x1000u
 
 static inline struct vivo_y21l *to_vivo_y21l(struct drm_panel *panel)
 {
@@ -213,6 +224,9 @@ static int vivo_y21l_enable(struct drm_panel *panel)
 	struct backlight_device *bd = ctx->panel.backlight;
 	int ret = 0;
 
+	/* v48: 模式设好 300ms 后 dump 一遍 MDP/DSI/INTF 寄存器 */
+	schedule_delayed_work(&ctx->dbg_work, msecs_to_jiffies(300));
+
 	if (!bd) {
 		dev_warn(&ctx->dsi->dev, "WB40 backlight MISSING (dts 没连上)\n");
 		return 0;
@@ -278,6 +292,63 @@ static const struct drm_display_mode vivo_y21l_mode = {
 	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
 };
 
+static void vivo_y21l_dump(struct vivo_y21l *ctx, const char *tag)
+{
+	struct device *dev = &ctx->dsi->dev;
+	void __iomem *m = ctx->mdp;
+	void __iomem *d = ctx->dsi_regs;
+	int i;
+	static const struct { const char *n; unsigned int off; } pp[] = {
+		{ "VIG0", 0x04000 }, { "RGB0", 0x14000 },
+		{ "RGB1", 0x16000 }, { "DMA0", 0x24000 },
+	};
+
+	if (!m) {
+		dev_info(dev, "WB48 %s no mdp iomem\n", tag);
+		return;
+	}
+	dev_info(dev, "WB48 %s MDP ifsel=%#x ctlop=%#x layer0=%#x layer1=%#x mdpen=%#x mdpst=%#x\n",
+		 tag, readl(m + 0x004), readl(m + 0x1014), readl(m + 0x1000),
+		 readl(m + 0x1004), readl(m + 0x010), readl(m + 0x014));
+	dev_info(dev, "WB48 %s LM0 blend=%#x outsz=%#x\n",
+		 tag, readl(m + 0x44000), readl(m + 0x44004));
+	dev_info(dev, "WB48 %s INTF1 en=%#x cfg=%#x hsync=%#x vper=%#x vlen=%#x "
+		 "dhctl=%#x vstart=%#x vend=%#x pfmt=%#x fcen=%#x fc=%u ln=%u\n",
+		 tag, readl(m + 0x6a800), readl(m + 0x6a804), readl(m + 0x6a808),
+		 readl(m + 0x6a80c), readl(m + 0x6a814), readl(m + 0x6a83c),
+		 readl(m + 0x6a81c), readl(m + 0x6a824), readl(m + 0x6a890),
+		 readl(m + 0x6a8a8), readl(m + 0x6a8ac), readl(m + 0x6a8b0));
+	for (i = 0; i < 4; i++)
+		dev_info(dev, "WB48 %s %s ssz=%#x osz=%#x addr=%#x cur=%#x fmt=%#x op=%#x fetch=%#x\n",
+			 tag, pp[i].n,
+			 readl(m + pp[i].off + 0x000), readl(m + pp[i].off + 0x00c),
+			 readl(m + pp[i].off + 0x014), readl(m + pp[i].off + 0x0a4),
+			 readl(m + pp[i].off + 0x030), readl(m + pp[i].off + 0x038),
+			 readl(m + pp[i].off + 0x048));
+	if (!d) {
+		dev_info(dev, "WB48 %s no dsi iomem\n", tag);
+		return;
+	}
+	dev_info(dev, "WB48 %s DSI ctrl=%#x vid=%#x ah=%#x av=%#x tot=%#x ahs=%#x "
+		 "vpos=%#x st=%#x fifo=%#x emask=%#x intctl=%#x clk=%#x flush=%#x dbmode=%#x\n",
+		 tag, readl(d + 0x004), readl(d + 0x010), readl(d + 0x024),
+		 readl(d + 0x028), readl(d + 0x02c), readl(d + 0x030),
+		 readl(d + 0x038), readl(d + 0x008), readl(d + 0x00c),
+		 readl(d + 0x10c), readl(d + 0x110), readl(d + 0x11c),
+		 readl(d + 0x1e4), readl(d + 0x1e8));
+}
+
+static void vivo_y21l_dbg_work(struct work_struct *work)
+{
+	struct vivo_y21l *ctx = container_of(to_delayed_work(work),
+					     struct vivo_y21l, dbg_work);
+
+	dev_info(&ctx->dsi->dev, "WB48 work start\n");
+	vivo_y21l_dump(ctx, "a");
+	msleep(500);
+	vivo_y21l_dump(ctx, "b");
+}
+
 static int vivo_y21l_probe(struct mipi_dsi_device *dsi)
 {
 	struct device *dev = &dsi->dev;
@@ -287,6 +358,11 @@ static int vivo_y21l_probe(struct mipi_dsi_device *dsi)
 	ctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);
 	if (!ctx)
 		return -ENOMEM;
+
+	ctx->mdp = devm_ioremap(dev, Y21L_MDP_PHYS, Y21L_MDP_SIZE);
+	ctx->dsi_regs = devm_ioremap(dev, Y21L_DSI_PHYS, Y21L_DSI_SIZE);
+	INIT_DELAYED_WORK(&ctx->dbg_work, vivo_y21l_dbg_work);
+	dev_info(dev, "WB48 ioremap mdp=%p dsi=%p\n", ctx->mdp, ctx->dsi_regs);
 
 	ctx->vdd = devm_regulator_get(dev, "vdd");
 	if (IS_ERR(ctx->vdd))
@@ -345,6 +421,7 @@ static void vivo_y21l_remove(struct mipi_dsi_device *dsi)
 {
 	struct vivo_y21l *ctx = mipi_dsi_get_drvdata(dsi);
 
+	cancel_delayed_work_sync(&ctx->dbg_work);
 	mipi_dsi_detach(dsi);
 	drm_panel_remove(&ctx->panel);
 }
