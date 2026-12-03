@@ -59,9 +59,9 @@ INSERTS = [
         "drivers/gpu/drm/msm/disp/mdp5/mdp5_plane.c",
         '\tDBG("%s: update", plane->name);',
         '\tif (new_state)\n'
-        '\t\tpr_info("WBLOG plane.update %s: en=%d fb_id=%d src=%u,%u %ux%u dst=%d,%d %ux%u\\n",\n'
+        '\t\tpr_info("WBLOG plane.update %s: en=%d fb_id=%u src=%u,%u %ux%u dst=%d,%d %ux%u\\n",\n'
         '\t\t\tplane->name, plane_enabled(new_state),\n'
-        '\t\t\tnew_state->fb ? new_state->fb->base.id : -1,\n'
+        '\t\t\tnew_state->fb ? new_state->fb->base.id : 0xffffffffu,\n'
         '\t\t\tnew_state->src.x1 >> 16, new_state->src.y1 >> 16,\n'
         '\t\t\t(unsigned int)drm_rect_width(&new_state->src) >> 16,\n'
         '\t\t\t(unsigned int)drm_rect_height(&new_state->src) >> 16,\n'
@@ -113,8 +113,8 @@ INSERTS = [
     (
         "drivers/gpu/drm/msm/dsi/dsi_host.c",
         "\tu32 data = 0, lane_ctrl = 0;",
-        '\tpr_info("WBLOG dsi.ctrl_enable: mode_flags=0x%lx video=%d burst=%d sync_pulse=%d fmt=%d\\n",\n'
-        '\t\tflags, !!(flags & MIPI_DSI_MODE_VIDEO), !!(flags & MIPI_DSI_MODE_VIDEO_BURST),\n'
+        '\tpr_info("WBLOG dsi.ctrl_enable: mode_flags=0x%x video=%d burst=%d sync_pulse=%d fmt=%d\\n",\n'
+        '\t\t(unsigned int)flags, !!(flags & MIPI_DSI_MODE_VIDEO), !!(flags & MIPI_DSI_MODE_VIDEO_BURST),\n'
         '\t\t!!(flags & MIPI_DSI_MODE_VIDEO_SYNC_PULSE), (int)mipi_fmt);\n',
         "dsi.ctrl_enable",
     ),
@@ -148,7 +148,7 @@ INSERTS = [
     ),
     (
         "drivers/gpu/drm/msm/dsi/phy/dsi_phy_28nm.c",
-        "\tvoid __iomem *base = phy->base;\n\n\twritel(DSI_28nm_PHY_TIMING_CTRL_0_CLK_ZERO(timing->clk_zero),",
+        'BEFORE:\twritel(DSI_28nm_PHY_TIMING_CTRL_0_CLK_ZERO(timing->clk_zero),',
         '\tpr_info("WBLOG phy.dphy_timing: clk_zero=%u clk_trail=%u hs_exit=%u hs_zero=%u "\n'
         '\t\t"hs_prepare=%u hs_trail=%u hs_rqst=%u\\n",\n'
         '\t\ttiming->clk_zero, timing->clk_trail, timing->hs_exit, timing->hs_zero,\n'
