@@ -21,6 +21,16 @@
  *      用 mipi_dsi_generic_write_seq_multi（generic 0x29）。NT35510s 的 b1
  *      (DSIM 控制) 是 DCS 命令，若只认 DCS 包，generic 写被忽略 -> 面板不进
  *      video mode -> DSI 链路全绿但黑屏。另加 b1/0x0a 回读日志用于验证。
+ * v50: 数字链路已证明健康（v49 四色提交全部成功、kmsg 零显示错误），断点
+ *      缩小到 DSI PHY / 面板接收。本版做两件判别性事情：
+ *      1) 周期性（2s×300）回读面板状态：0x0A RDDPM、0x0E RDDSM、
+ *         0x0F RDDSDR（自诊断：bit7 DSI 错 / bit6 D-PHY 错 / bit5 协议错）。
+ *         视频流期间回读必须临时置 LPM 标志（mipi_dsi_device_transfer
+ *         按 dsi->mode_flags 给消息打 MIPI_DSI_MSG_USE_LPM）。
+ *      2) 模块参数 tpg=1 时调用 msm_dsi_host_test_pattern_en()，让 DSI
+ *         控制器自己输出棋盘格（绕过 MDP 像素通路），用于区分
+ *         "MDP->DSI 内容通路问题" 与 "PHY/面板问题"。
+ *         运行时开关：w /sys/module/<KBUILD_MODNAME>/parameters/tpg 1|0
  */
 
 #include <linux/backlight.h>
@@ -29,6 +39,7 @@
 #include <linux/io.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/regulator/consumer.h>
 #include <linux/workqueue.h>
 
@@ -48,12 +59,30 @@ struct vivo_y21l {
 	void __iomem *mdp;
 	void __iomem *dsi_regs;
 	struct delayed_work dbg_work;
+	/* v50 */
+	unsigned int dbg_tick;
+	bool tpg_on;
 };
 
 #define Y21L_MDP_PHYS	0x01a01000u
 #define Y21L_MDP_SIZE	0x89000u
 #define Y21L_DSI_PHYS	0x01a98000u
 #define Y21L_DSI_SIZE	0x1000u
+
+/* v50: DSI 控制器测试图案寄存器（dsi.xml: 0x158/0x160/0x198/0x1a0） */
+#define Y21L_DSI_TPG_CTRL	0x158
+#define Y21L_DSI_TPG_INIT_VAL	0x160
+#define Y21L_DSI_TPG_MAIN_CTRL	0x198
+#define Y21L_DSI_TPG_VIDEO_CFG	0x1a0
+
+/* v50: 1 = DSI 控制器输出棋盘格测试图案（绕过 MDP），0 = 正常像素流。
+ * 运行时可通过 /sys/module/<KBUILD_MODNAME>/parameters/tpg 切换。 */
+static int tpg_enable;
+module_param_named(tpg, tpg_enable, int, 0644);
+MODULE_PARM_DESC(tpg, "DSI controller test pattern: 0=off, 1=checkerboard");
+
+/* dsi.h 里声明、未 EXPORT_SYMBOL；面板驱动与 DRM_MSM 同为内建，链接期解析。 */
+extern void msm_dsi_host_test_pattern_en(struct mipi_dsi_host *host);
 
 static inline struct vivo_y21l *to_vivo_y21l(struct drm_panel *panel)
 {
@@ -224,7 +253,8 @@ static int vivo_y21l_enable(struct drm_panel *panel)
 	struct backlight_device *bd = ctx->panel.backlight;
 	int ret = 0;
 
-	/* v48: 模式设好 300ms 后 dump 一遍 MDP/DSI/INTF 寄存器 */
+	/* v50: 300ms 后开始周期性回读（2s x 300 次），tick 0 仍做 v48/v49 寄存器 dump */
+	ctx->dbg_tick = 0;
 	schedule_delayed_work(&ctx->dbg_work, msecs_to_jiffies(300));
 
 	if (!bd) {
@@ -249,6 +279,8 @@ static int vivo_y21l_disable(struct drm_panel *panel)
 		bd->props.brightness = 0;
 		backlight_update_status(bd);
 	}
+
+	ctx->tpg_on = false;
 
 	return 0;
 }
@@ -329,14 +361,61 @@ static void vivo_y21l_dbg_work(struct work_struct *work)
 {
 	struct vivo_y21l *ctx = container_of(to_delayed_work(work),
 					     struct vivo_y21l, dbg_work);
-	u8 pm = 0;
-	int r;
+	struct device *dev = &ctx->dsi->dev;
+	unsigned int tick = ctx->dbg_tick;
+	unsigned long saved;
+	u8 pm = 0, dsm = 0, dsdr = 0;
+	int rpm, rsm, rsdr;
 
-	r = mipi_dsi_dcs_read(ctx->dsi, 0x0a, &pm, 1);
-	dev_info(&ctx->dsi->dev, "WB49 work start, rdpm ret=%d val=%#x\n", r, pm);
-	vivo_y21l_dump(ctx, "a");
-	msleep(500);
-	vivo_y21l_dump(ctx, "b");
+	if (!ctx->prepared)
+		return;
+
+	/* v50: 视频流已启动，命令通道回读要临时进 LPM */
+	saved = ctx->dsi->mode_flags;
+	ctx->dsi->mode_flags = saved | MIPI_DSI_MODE_LPM;
+	rpm = mipi_dsi_dcs_read(ctx->dsi, 0x0a, &pm, 1);
+	rsm = mipi_dsi_dcs_read(ctx->dsi, 0x0e, &dsm, 1);
+	rsdr = mipi_dsi_dcs_read(ctx->dsi, 0x0f, &dsdr, 1);
+	ctx->dsi->mode_flags = saved;
+
+	/* RDDSDR: bit7 DSI 错 / bit6 D-PHY 错 / bit5 协议错，全 0 = 面板未见链路错误 */
+	dev_info(dev, "WB50 tick=%u RDDPM r=%d v=%#x RDDSM r=%d v=%#x "
+		 "RDDSDR r=%d v=%#x tpg=%d\n",
+		 tick, rpm, pm, rsm, dsm, rsdr, dsdr, tpg_enable);
+
+	if (tick == 0) {
+		vivo_y21l_dump(ctx, "a");
+		msleep(500);
+		vivo_y21l_dump(ctx, "b");
+	}
+
+	if (ctx->dsi_regs) {
+		u32 ctrl;
+
+		if (tpg_enable && !ctx->tpg_on) {
+			dev_info(dev, "WB50 tpg before: ctrl=%#x init=%#x main=%#x vid=%#x\n",
+				 readl(ctx->dsi_regs + Y21L_DSI_TPG_CTRL),
+				 readl(ctx->dsi_regs + Y21L_DSI_TPG_INIT_VAL),
+				 readl(ctx->dsi_regs + Y21L_DSI_TPG_MAIN_CTRL),
+				 readl(ctx->dsi_regs + Y21L_DSI_TPG_VIDEO_CFG));
+			msm_dsi_host_test_pattern_en(ctx->dsi->host);
+			ctx->tpg_on = true;
+			dev_info(dev, "WB50 tpg after: ctrl=%#x init=%#x main=%#x vid=%#x\n",
+				 readl(ctx->dsi_regs + Y21L_DSI_TPG_CTRL),
+				 readl(ctx->dsi_regs + Y21L_DSI_TPG_INIT_VAL),
+				 readl(ctx->dsi_regs + Y21L_DSI_TPG_MAIN_CTRL),
+				 readl(ctx->dsi_regs + Y21L_DSI_TPG_VIDEO_CFG));
+		} else if (!tpg_enable && ctx->tpg_on) {
+			ctrl = readl(ctx->dsi_regs + Y21L_DSI_TPG_CTRL);
+			writel(ctrl & ~1u, ctx->dsi_regs + Y21L_DSI_TPG_CTRL);
+			ctx->tpg_on = false;
+			dev_info(dev, "WB50 tpg off: ctrl %#x -> %#x\n", ctrl,
+				 readl(ctx->dsi_regs + Y21L_DSI_TPG_CTRL));
+		}
+	}
+
+	if (++ctx->dbg_tick < 300)
+		schedule_delayed_work(&ctx->dbg_work, msecs_to_jiffies(2000));
 }
 
 static int vivo_y21l_probe(struct mipi_dsi_device *dsi)
@@ -353,6 +432,8 @@ static int vivo_y21l_probe(struct mipi_dsi_device *dsi)
 	ctx->dsi_regs = devm_ioremap(dev, Y21L_DSI_PHYS, Y21L_DSI_SIZE);
 	INIT_DELAYED_WORK(&ctx->dbg_work, vivo_y21l_dbg_work);
 	dev_info(dev, "WB49 ioremap mdp=%p dsi=%p\n", ctx->mdp, ctx->dsi_regs);
+	dev_info(dev, "WB50 panel driver v50: tpg knob /sys/module/%s/parameters/tpg\n",
+		 KBUILD_MODNAME);
 
 	ctx->vdd = devm_regulator_get(dev, "vdd");
 	if (IS_ERR(ctx->vdd))
