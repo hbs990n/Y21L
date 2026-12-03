@@ -100,6 +100,9 @@ static int vivo_y21l_on(struct vivo_y21l *ctx)
 	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 20);
 
+	dev_info(&ctx->dsi->dev, "WB40 panel.on: dcs_accum_err=%d mode_flags=0x%lx\n",
+		 dsi_ctx.accum_err, ctx->dsi->mode_flags);
+
 	return dsi_ctx.accum_err;
 }
 
@@ -303,6 +306,15 @@ static int vivo_y21l_probe(struct mipi_dsi_device *dsi)
 	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_SYNC_PULSE;
 	dsi->format = MIPI_DSI_FMT_RGB888;
 	dsi->lanes = 2;
+
+	/* v43: 把面板自己声明的时序打进 kmsg，避免"以为的时序"和"实际的时序"不一致 */
+	dev_info(dev, "WB40 panel mode: %ux%u clk=%u htotal=%u vtotal=%u "
+		 "hsync=%u-%u vsync=%u-%u flags=0x%x lanes=%u flags_dsi=0x%lx\n",
+		 vivo_y21l_mode.hdisplay, vivo_y21l_mode.vdisplay, vivo_y21l_mode.clock,
+		 vivo_y21l_mode.htotal, vivo_y21l_mode.vtotal,
+		 vivo_y21l_mode.hsync_start, vivo_y21l_mode.hsync_end,
+		 vivo_y21l_mode.vsync_start, vivo_y21l_mode.vsync_end,
+		 vivo_y21l_mode.flags, dsi->lanes, dsi->mode_flags);
 
 	ret = mipi_dsi_attach(dsi);
 	if (ret < 0) {
