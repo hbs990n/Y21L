@@ -42,6 +42,19 @@
  *         所以 TPG 等寄存器必须 +4。v50 按 xml 原始偏移读，全部读到 0。
  *      另加 RDID(0x04) 识别面板 IC，以及 tick0 一次 DSI 控制块整块 dump
  *      （物理 0x0~0x1f8），用于在设备上直接验证偏移与 video 引擎状态。
+ *
+ * v52: v51 实测：RDDPM=0x9c（display on 已置位）、DSI 链路全绿（PLL 锁、
+ *      lane HS、MDP 提交零错误），但屏幕是静止雪花、MDP 渲染/TPG 都不改色，
+ *      而 LK fastboot 在同一面板上正常出图。根因定位到 DSI6G 视频时序的
+ *      双缓冲：8916/8939（HW rev>=103）时序寄存器是双缓冲的，LK 末尾置
+ *      TIMING_DB_MODE=1、写完再 TIMING_FLUSH=1 才锁存进活动时序发生器；
+ *      主线 msm dsi 寄存器表里没有这两个寄存器，从不 flush -> 活动时序停在
+ *      复位值 -> 引擎组不出合法帧 -> 面板收不到画面（雪花），而 PLL/lane/
+ *      MDP PP_DONE 都不依赖 DSI 时序所以全绿。v52 在 enable()（DSI 已上电、
+ *      面板已初始化）里：置 DB_MODE -> 用主线已算好、与 MDP 一致的时序重写
+ *      影子寄存器 -> FLUSH -> 关再开 CTRL 视频位重启引擎；并用循环寄存器
+ *      dump 的 0x24/0x28/0x2c 与 0x1e4/0x1e8 对照锁存前后。
+ *      另加 action 参数做一次性诊断（清 RDDSDR 看错误是否持续 / 读 MCS ID）。
  */
 
 #include <linux/backlight.h>
@@ -89,11 +102,55 @@ struct vivo_y21l {
 #define Y21L_DSI_TPG_MAIN_CTRL	(0x198 + Y21L_DSI_REG_SHIFT)
 #define Y21L_DSI_TPG_VIDEO_CFG	(0x1a0 + Y21L_DSI_REG_SHIFT)
 
+/* v52: 物理偏移寄存器（与 LK platform/msm8916/include/platform/iomap.h
+ * 完全一致，这些值已经含 +4 偏移，直接加到物理基址上用，不要再 +4）。
+ *
+ * 关键差异：DSI6G 的视频时序寄存器在 8916/8939（HW rev >= 103）上是
+ * 双缓冲的，必须置 TIMING_DB_MODE=1 把新时序写进影子寄存器、再写
+ * TIMING_FLUSH=1 才真正锁存到正在跑的活动时序发生器。LK 末尾有这两步，
+ * 主线 msm dsi 寄存器表里根本没有这俩寄存器，所以从没 flush 过 ->
+ * 活动时序保持复位值 -> 引擎组不出合法帧 -> 面板收不到画面（静态雪花），
+ * 而 PLL/lane/MDP PP_DONE 全部正常（它们不依赖 DSI 时序）。
+ * 这些偏移是 LK ctl_base 物理偏移；本驱动 dsi_regs 也是物理基址。 */
+#define Y21L_DSI_CTRL_PHYS	0x004
+#define Y21L_DSI_VID_CFG0_PHYS	0x010
+#define Y21L_DSI_ACTIVE_H_PHYS	0x024
+#define Y21L_DSI_ACTIVE_V_PHYS	0x028
+#define Y21L_DSI_TOTAL_PHYS	0x02c
+#define Y21L_DSI_HSYNC_PHYS	0x030
+#define Y21L_DSI_VSYNC_HPOS_PHYS 0x034
+#define Y21L_DSI_VSYNC_VPOS_PHYS 0x038
+#define Y21L_DSI_LANE_STATUS_PHYS 0x0a8
+#define Y21L_DSI_HS_TIMER_PHYS	0x0bc
+#define Y21L_DSI_MISR_VIDEO_PHYS 0x0a4
+#define Y21L_DSI_ERR_INT_MASK0_PHYS 0x10c
+#define Y21L_DSI_INT_CTRL_PHYS	0x110
+#define Y21L_DSI_CLK_CTRL_PHYS	0x11c
+#define Y21L_DSI_CLK_STATUS_PHYS 0x120
+#define Y21L_DSI_TIMING_FLUSH_PHYS 0x1e4
+#define Y21L_DSI_TIMING_DB_MODE_PHYS 0x1e8
+
 /* v50: 1 = DSI 控制器输出棋盘格测试图案（绕过 MDP），0 = 正常像素流。
  * 运行时可通过 /sys/module/<KBUILD_MODNAME>/parameters/tpg 切换。 */
 static int tpg_enable;
 module_param_named(tpg, tpg_enable, int, 0644);
 MODULE_PARM_DESC(tpg, "DSI controller test pattern: 0=off, 1=checkerboard");
+
+/* v52: 1 = enable() 时执行 DSI 时序双缓冲 flush + 视频引擎重启（本版候选修复）。
+ * 这是 8916/8939 DSI6G 上主线缺失、而 LK 必做的一步。可运行时关掉做对照。 */
+static int flushfix = 1;
+module_param_named(flushfix, flushfix, int, 0644);
+MODULE_PARM_DESC(flushfix, "DSI timing DB flush + video restart in enable: 0/1");
+
+/* v52: 运行时诊断动作，写一次执行一次（在 dbg_work 里）：
+ *   1 = 清 RDDSDR(0x0F 写 0x00) 后延迟重读（判断错误是历史锁存还是持续发生）
+ *   3 = 读 NT35510 MCS ID 0xDA/0xDB/0xDC（识别面板变体）
+ *   4 = 手工再做一次 flush+restart（不重启内核重跑候选修复）
+ *   5 = 只重启视频引擎（不动 DB/FLUSH，用来拆解 flush 与 restart 各自的作用）
+ * 例：w /sys/module/<mod>/parameters/action 1 */
+static int dbg_action;
+module_param_named(action, dbg_action, int, 0644);
+MODULE_PARM_DESC(action, "one-shot diag action: 1=clear RDDSDR, 3=read MCS IDs, 4=flush+restart, 5=restart only");
 
 /* dsi.h 里声明、未 EXPORT_SYMBOL；面板驱动与 DRM_MSM 同为内建，链接期解析。 */
 extern void msm_dsi_host_test_pattern_en(struct mipi_dsi_host *host);
@@ -272,6 +329,89 @@ static int vivo_y21l_unprepare(struct drm_panel *panel)
 
 static const struct drm_display_mode vivo_y21l_mode;
 
+static void vivo_y21l_dsi_log(struct vivo_y21l *ctx, const char *tag)
+{
+	struct device *dev = &ctx->dsi->dev;
+	void __iomem *d = ctx->dsi_regs;
+
+	if (!d)
+		return;
+	dev_info(dev, "WB52 %s ctrl=%#x db=%#x flush=%#x act_h=%#x act_v=%#x "
+		 "tot=%#x hsync=%#x vpos=%#x vidcfg=%#x clkst=%#x lane=%#x\n",
+		 tag,
+		 readl(d + Y21L_DSI_CTRL_PHYS),
+		 readl(d + Y21L_DSI_TIMING_DB_MODE_PHYS),
+		 readl(d + Y21L_DSI_TIMING_FLUSH_PHYS),
+		 readl(d + Y21L_DSI_ACTIVE_H_PHYS),
+		 readl(d + Y21L_DSI_ACTIVE_V_PHYS),
+		 readl(d + Y21L_DSI_TOTAL_PHYS),
+		 readl(d + Y21L_DSI_HSYNC_PHYS),
+		 readl(d + Y21L_DSI_VSYNC_VPOS_PHYS),
+		 readl(d + Y21L_DSI_VID_CFG0_PHYS),
+		 readl(d + Y21L_DSI_CLK_STATUS_PHYS),
+		 readl(d + Y21L_DSI_LANE_STATUS_PHYS));
+}
+
+/* DSI6G 双缓冲时序：置 DB_MODE -> 把当前（MDP 一致）时序重写进影子 ->
+ * FLUSH 锁存 -> 重启视频引擎，让面板在初始化完成后收到第一帧。
+ * 注意：这里重写的是主线已经算好、与 MDP5 时序一致的值，不套 LK 数值
+ * （LK 的 ACTIVE/TOTAL 参数化方式与主线 htotal/vtotal 不同，直接照搬会
+ * 与 MDP 输出行宽不匹配）。 */
+static void vivo_y21l_dsi_flush_restart(struct vivo_y21l *ctx)
+{
+	struct device *dev = &ctx->dsi->dev;
+	void __iomem *d = ctx->dsi_regs;
+	u32 ctrl, ah, av, tot, hs, hp, vp;
+
+	if (!d)
+		return;
+
+	vivo_y21l_dsi_log(ctx, "pre-fix");
+
+	ah = readl(d + Y21L_DSI_ACTIVE_H_PHYS);
+	av = readl(d + Y21L_DSI_ACTIVE_V_PHYS);
+	tot = readl(d + Y21L_DSI_TOTAL_PHYS);
+	hs = readl(d + Y21L_DSI_HSYNC_PHYS);
+	hp = readl(d + Y21L_DSI_VSYNC_HPOS_PHYS);
+	vp = readl(d + Y21L_DSI_VSYNC_VPOS_PHYS);
+
+	writel(1, d + Y21L_DSI_TIMING_DB_MODE_PHYS);
+	writel(ah, d + Y21L_DSI_ACTIVE_H_PHYS);
+	writel(av, d + Y21L_DSI_ACTIVE_V_PHYS);
+	writel(tot, d + Y21L_DSI_TOTAL_PHYS);
+	writel(hs, d + Y21L_DSI_HSYNC_PHYS);
+	writel(hp, d + Y21L_DSI_VSYNC_HPOS_PHYS);
+	writel(vp, d + Y21L_DSI_VSYNC_VPOS_PHYS);
+	writel(1, d + Y21L_DSI_TIMING_FLUSH_PHYS);
+	/* 读回保证 write 到达，再动 CTRL */
+	(void)readl(d + Y21L_DSI_TIMING_FLUSH_PHYS);
+
+	ctrl = readl(d + Y21L_DSI_CTRL_PHYS);
+	writel(ctrl & ~(1u << 1), d + Y21L_DSI_CTRL_PHYS);	/* video off */
+	udelay(1000);
+	writel(ctrl, d + Y21L_DSI_CTRL_PHYS);			/* video on */
+
+	dev_info(dev, "WB52 flush+restart done: ctrl %#x ah=%#x av=%#x tot=%#x "
+		 "hs=%#x vp=%#x\n", ctrl, ah, av, tot, hs, vp);
+	vivo_y21l_dsi_log(ctx, "post-fix");
+}
+
+/* 只重启视频引擎，不碰 DB/FLUSH，用来单独验证 restart 的效果 */
+static void vivo_y21l_dsi_restart_only(struct vivo_y21l *ctx)
+{
+	void __iomem *d = ctx->dsi_regs;
+	u32 ctrl;
+
+	if (!d)
+		return;
+	vivo_y21l_dsi_log(ctx, "pre-restart");
+	ctrl = readl(d + Y21L_DSI_CTRL_PHYS);
+	writel(ctrl & ~(1u << 1), d + Y21L_DSI_CTRL_PHYS);
+	udelay(1000);
+	writel(ctrl, d + Y21L_DSI_CTRL_PHYS);
+	vivo_y21l_dsi_log(ctx, "post-restart");
+}
+
 /* v40: 显式开关背光（不依赖 drm_panel 核心的自动开关） */
 static int vivo_y21l_enable(struct drm_panel *panel)
 {
@@ -282,6 +422,14 @@ static int vivo_y21l_enable(struct drm_panel *panel)
 	/* v50: 300ms 后开始周期性回读（2s x 300 次），tick 0 仍做 v48/v49 寄存器 dump */
 	ctx->dbg_tick = 0;
 	schedule_delayed_work(&ctx->dbg_work, msecs_to_jiffies(300));
+
+	/* v52: 关键修复 —— DSI6G 时序双缓冲 flush + 初始化完成后重启视频引擎。
+	 * 此时 DSI 已由 bridge pre_enable 上电并在跑，但活动时序从未 flush，
+	 * 面板也刚初始化完，这里把时序锁存并重新起流。 */
+	if (flushfix) {
+		vivo_y21l_dsi_flush_restart(ctx);
+		dev_info(&ctx->dsi->dev, "WB40 panel.enable: flushfix applied\n");
+	}
 
 	if (!bd) {
 		dev_warn(&ctx->dsi->dev, "WB40 backlight MISSING (dts 没连上)\n");
@@ -418,6 +566,40 @@ static void vivo_y21l_dbg_work(struct work_struct *work)
 		 "RDDSDR r=%d v=%#x tpg=%d\n",
 		 tick, rpm, pm, rsm, dsm, rsdr, dsdr, tpg_enable);
 
+	/* v52: 一次性诊断动作（向 action 参数写一次即执行一次） */
+	if (dbg_action) {
+		unsigned int act = dbg_action;
+
+		dbg_action = 0;
+		if (act == 1 || act == 3) {
+			u8 a = 0, b = 0, c = 0;
+			int ra, rb, rc, rw;
+
+			ctx->dsi->mode_flags = saved | MIPI_DSI_MODE_LPM;
+			if (act == 1) {
+				/* 先读当前锁存值，写 0x00 清错，100ms 后重读：
+				 * 仍为 0 = 错误是历史锁存（初始化期）；又变非 0 = 持续发生。 */
+				ra = mipi_dsi_dcs_read(ctx->dsi, 0x0f, &a, 1);
+				rw = mipi_dsi_dcs_write(ctx->dsi, 0x0f, &b, 1);
+				msleep(100);
+				rc = mipi_dsi_dcs_read(ctx->dsi, 0x0f, &c, 1);
+				dev_info(dev, "WB52 act1 RDDSDR pre r=%d v=%#x, clr wr=%d, "
+					 "post r=%d v=%#x\n", ra, a, rw, rc, c);
+			} else {
+				ra = mipi_dsi_dcs_read(ctx->dsi, 0xda, &a, 1);
+				rb = mipi_dsi_dcs_read(ctx->dsi, 0xdb, &b, 1);
+				rc = mipi_dsi_dcs_read(ctx->dsi, 0xdc, &c, 1);
+				dev_info(dev, "WB52 act3 MCS ID da r=%d v=%#x, db r=%d "
+					 "v=%#x, dc r=%d v=%#x\n", ra, a, rb, b, rc, c);
+			}
+			ctx->dsi->mode_flags = saved;
+		} else if (act == 4) {
+			vivo_y21l_dsi_flush_restart(ctx);
+		} else if (act == 5) {
+			vivo_y21l_dsi_restart_only(ctx);
+		}
+	}
+
 	if (tick == 0) {
 		vivo_y21l_dump(ctx, "a");
 		/* v51: 物理 0x0~0x1f8 整块 dump。主线 ctrl_base 是 ioremap+4，
@@ -485,8 +667,8 @@ static int vivo_y21l_probe(struct mipi_dsi_device *dsi)
 	ctx->dsi_regs = devm_ioremap(dev, Y21L_DSI_PHYS, Y21L_DSI_SIZE);
 	INIT_DELAYED_WORK(&ctx->dbg_work, vivo_y21l_dbg_work);
 	dev_info(dev, "WB49 ioremap mdp=%p dsi=%p\n", ctx->mdp, ctx->dsi_regs);
-	dev_info(dev, "WB51 panel driver v51: tpg knob /sys/module/%s/parameters/tpg\n",
-		 KBUILD_MODNAME);
+	dev_info(dev, "WB52 panel driver v52: flushfix=%d action knob /sys/module/%s/parameters/{flushfix,action,tpg}\n",
+		 flushfix, KBUILD_MODNAME);
 
 	ctx->vdd = devm_regulator_get(dev, "vdd");
 	if (IS_ERR(ctx->vdd))
