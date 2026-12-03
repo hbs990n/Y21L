@@ -1,5 +1,5 @@
 /*
- * WB64 debug init (v4, ARM64 port of init_shell.c)
+ * WB64 debug init (v8, ARM64 port of init_shell.c)
  *
  * 与 32 位 init_shell.c 完全同构：给内核一个"活着的调试通道"——
  * USB CDC ACM 串口 + 内置微型 shell，不依赖 busybox / libc。
@@ -45,6 +45,8 @@
 #define SYS_clone 220
 #define SYS_set_tid_address 96
 #define SYS_kill 129
+#define SYS_mmap 222
+#define SYS_munmap 216
 
 #define AT_FDCWD (-100L)
 #define SIGCHLD 17
@@ -56,6 +58,7 @@
 #define O_WRONLY 1
 #define O_RDWR 2
 #define O_CREAT 0100
+#define O_TRUNC 01000
 #define O_NONBLOCK 04000
 
 /* ARM64: syscall number in x8, args in x0..x5 */
@@ -83,6 +86,7 @@ static unsigned long slen(const char *s)
 }
 
 static int strcmp(const char *a, const char *b);
+static void sleep_ms(long ms);
 
 static long o_fd = 1;
 
@@ -151,6 +155,72 @@ static void cat(const char *p)
 	sc(SYS_close, fd, 0, 0, 0, 0, 0);
 }
 
+/* v9: ev [ms] [eventN] —— 读 /dev/input/eventN（默认 event3），打印 input_event。
+ * arm64 结构：timeval(2x8=16B) + type(u16) + code(u16) + value(s32) = 24B。
+ * 只打印 EV_ABS / EV_KEY / 每个 SYN_REPORT 一行，方便核对触摸坐标范围。 */
+static void ev(long ms, const char *node)
+{
+	char b[24 * 8];
+	char path[40];
+	const char *s;
+	int k = 0;
+	long fd, n, i, left = ms;
+	path[k++] = '/'; path[k++] = 'd'; path[k++] = 'e'; path[k++] = 'v';
+	path[k++] = '/'; path[k++] = 'i'; path[k++] = 'n'; path[k++] = 'p';
+	path[k++] = 'u'; path[k++] = 't'; path[k++] = '/';
+	for (s = node; *s && k < 38; s++)
+		path[k++] = *s;
+	path[k] = 0;
+
+	fd = xopen(path, O_RDONLY | O_NONBLOCK);
+	if (fd < 0) {
+		put("ev: open failed ");
+		putd(fd);
+		put(" (");
+		put(path);
+		put(")");
+		nl();
+		return;
+	}
+	put("[ev: listening ");
+	put(path);
+	put(" ...]\r\n");
+	while (left > 0) {
+		int printed = 0;
+		n = sc(SYS_read, fd, (long)b, sizeof(b), 0, 0, 0);
+		if (n >= 24) {
+			for (i = 0; i + 24 <= n; i += 24) {
+				unsigned short t = *(unsigned short *)(b + i + 16);
+				unsigned short c = *(unsigned short *)(b + i + 18);
+				int v = *(int *)(b + i + 20);
+				if (t == 3) {			/* EV_ABS */
+					put(c == 53 ? "X=" : (c == 54 ? "Y=" : "ABS"));
+					if (c != 53 && c != 54)
+						putd(c);
+					if (c != 53 && c != 54)
+						put("=");
+					putd(v);
+					put(" ");
+					printed = 1;
+				} else if (t == 1) {		/* EV_KEY */
+					put("KEY"); putd(c); put("="); putd(v); put(" ");
+					printed = 1;
+				} else if (t == 0 && printed) {	/* EV_SYN */
+					nl();
+					printed = 0;
+				}
+			}
+		} else if (n == -EAGAIN) {
+			sleep_ms(20);
+			left -= 20;
+		} else if (n < 0) {
+			break;
+		}
+	}
+	sc(SYS_close, fd, 0, 0, 0, 0, 0);
+	put("[ev: done]\r\n");
+}
+
 struct dirent64 {
 	unsigned long long d_ino;
 	long long d_off;
@@ -214,6 +284,139 @@ static void sleep_ms(long ms)
 	ts[0] = ms / 1000;
 	ts[1] = (ms % 1000) * 1000000L;
 	sc(SYS_nanosleep, (long)ts, 0, 0, 0, 0, 0);
+}
+
+/* v6: 物理地址写。/dev/mem + mmap 一页，写入 32-bit 值。
+ * PROT_READ|PROT_WRITE=3, MAP_SHARED=1, fd=/dev/mem */
+#define MAP_SHARED 1
+#define PROT_RW 3
+static long devmem_w(unsigned long phys, unsigned int val)
+{
+	long fd = sc(SYS_openat, AT_FDCWD, (long)"/dev/mem",
+			O_RDWR, 0, 0, 0);
+	long p;
+	volatile unsigned int *v;
+	if (fd < 0) {
+		put("devmem: open /dev/mem failed ");
+		putd(fd);
+		nl();
+		return fd;
+	}
+	p = sc(SYS_mmap, 0, 4096, PROT_RW, MAP_SHARED, fd,
+		(long)(phys & ~0xfffUL));
+	/* v7: 修复符号判断。mmap 成功返回用户态正地址（如 0x0000ffffb2576000），
+	 * 旧写法 `p > -4096` 把任何正数都判成失败，SPMI 写入被整段跳过。
+	 * 正确语义 = 内核 IS_ERR_VALUE: (unsigned long)p >= (unsigned long)-4095。
+	 * 错误码落在 [-4095,-1]，即无符号下 >= -4095；合法地址远小于该值。 */
+	if ((unsigned long)p >= (unsigned long)-4095UL) {
+		put("devmem: mmap failed ");
+		putd(p);
+		nl();
+		sc(SYS_close, fd, 0, 0, 0, 0, 0);
+		return p;
+	}
+	v = (volatile unsigned int *)(p + (phys & 0xfff));
+	*v = val;
+	__asm__ volatile("dsb sy" ::: "memory");
+	sc(SYS_munmap, p, 4096, 0, 0, 0, 0);
+	sc(SYS_close, fd, 0, 0, 0, 0, 0);
+	return 0;
+}
+
+/* v8: 物理地址读。与 devmem_w 对称，返回 32-bit 值（错误码为负）。
+ * 用 PROT_READ|PROT_WRITE=3 / MAP_SHARED=1，O_RDWR 打开 /dev/mem。 */
+static long devmem_r(unsigned long phys)
+{
+	long fd = sc(SYS_openat, AT_FDCWD, (long)"/dev/mem",
+			O_RDWR, 0, 0, 0);
+	long p;
+	volatile unsigned int *v;
+	unsigned int val;
+	if (fd < 0) {
+		put("devmem_r: open /dev/mem failed ");
+		putd(fd);
+		nl();
+		return fd;
+	}
+	p = sc(SYS_mmap, 0, 4096, PROT_RW, MAP_SHARED, fd,
+		(long)(phys & ~0xfffUL));
+	if ((unsigned long)p >= (unsigned long)-4095UL) {
+		put("devmem_r: mmap failed ");
+		putd(p);
+		nl();
+		sc(SYS_close, fd, 0, 0, 0, 0, 0);
+		return p;
+	}
+	v = (volatile unsigned int *)(p + (phys & 0xfff));
+	val = *v;
+	sc(SYS_munmap, p, 4096, 0, 0, 0, 0);
+	sc(SYS_close, fd, 0, 0, 0, 0, 0);
+	return (long)val;
+}
+
+/* v10: 往 /dev/fb0 填满纯色，用来验证 DRM -> MDP5 -> DSI -> 面板 整条链路。
+ * 参数：color(RRGGBB hex) [w] [h]，默认 480x854，32bpp（DRM fbdev emulation）。
+ * 这是标准系统通道：内核 DRM 驱动建好 fbdev，用户态只管画像素。 */
+static void fb_fill(unsigned int color, long w, long h)
+{
+	long fd = xopen("/dev/fb0", O_RDWR);
+	long p;
+	unsigned long len = (unsigned long)w * (unsigned long)h * 4UL;
+	volatile unsigned int *v;
+	unsigned long i, n;
+	if (fd < 0) {
+		put("fb: open /dev/fb0 failed ");
+		putd(fd);
+		nl();
+		return;
+	}
+	p = sc(SYS_mmap, 0, (long)len, PROT_RW, MAP_SHARED, fd, 0);
+	if ((unsigned long)p >= (unsigned long)-4095UL) {
+		put("fb: mmap failed ");
+		putd(p);
+		nl();
+		sc(SYS_close, fd, 0, 0, 0, 0, 0);
+		return;
+	}
+	v = (volatile unsigned int *)p;
+	n = len / 4;
+	for (i = 0; i < n; i++)
+		v[i] = color;
+	__asm__ volatile("dsb sy" ::: "memory");
+	sc(SYS_munmap, p, (long)len, 0, 0, 0, 0);
+	sc(SYS_close, fd, 0, 0, 0, 0, 0);
+	put("fb: filled ");
+	putd((long)w);
+	put("x");
+	putd(h);
+	put(" color=");
+	putd((long)color);
+	nl();
+}
+
+/* v6: 用 SPMI Arbiter v2 写一个 PMIC 寄存器（PON APID=1）。
+ * 写通道 CMD/CFG/STATUS/WDATA0 @ 0x2408000/+4/+8/+0x10
+ * CMD = (opc<<27)|((reg&0xff)<<4)|bc ; opc=0 EXT_WRITEL */
+static void pon_wreg(unsigned int off, unsigned int val)
+{
+	unsigned int cmd = ((off & 0xff) << 4); /* opc=0, bc=0 */
+	devmem_w(0x2408010, val);              /* WDATA0 */
+	devmem_w(0x2408000, cmd);              /* CMD: fire */
+}
+
+/* v6: reboot to LK/fastboot —— 不依赖内核 reboot-mode 驱动。
+ * 直接写 PON_SOFT_RB_SPARE(0x88F)=0x08，再 WARM_RESET。
+ * 序列与 tools/kreboot.sh 逐字一致（该项目已验证可靠）。 */
+static void reboot_lk(void)
+{
+	put("lk: writing 0x88F=0x08 + WARM_RESET...\r\n");
+	pon_wreg(0x8F, 0x08);        /* fastboot flag */
+	sleep_ms(20);
+	pon_wreg(0x5B, 0);           /* WARM_RESET: disarm */
+	pon_wreg(0x5A, 0x1);         /* enable reset */
+	pon_wreg(0x5B, 0x80);        /* trigger */
+	devmem_w(0x004AB000, 0);     /* PS_HOLD -> 0 = warm reset now */
+	put("lk: reset sequence sent\r\n");
 }
 
 /* v4: 可能阻塞的命令（cat 流式文件 / w 触发内核 i2c_transfer）放进子进程，
@@ -352,6 +555,91 @@ static int split(char *s, char **v, int max)
 	return n;
 }
 
+/* ---- v10: rx <path> <size> —— 串口二进制收文件（freestanding） ----
+ * 协议（主机 ser_send.py <-> 设备 shell）：
+ *   1) 主机发命令 "rx <path> <size>\n"，设备回 "R" (READY)
+ *   2) 帧: 'W' 'B' seq(1B) len(1B) payload[len] xor(1B)
+ *      xor = 前面所有字节(W,B,seq,len,payload...)逐字节异或
+ *      len 范围 1..240；seq 从 0 递增，到 255 回绕
+ *   3) 设备校验 OK -> 写文件, 回 'A' seq (ACK)
+ *      校验错/序号错 -> 回 'N' seq (NAK)，主机重传该帧
+ *   4) 收满 size 字节 -> 回 'D' (done)，关闭文件
+ * 说明：rx 独占 fd 0 同步接收；此时 shell 不执行别的命令。
+ */
+static int rx_read_byte(long fd, unsigned char *out, long timeout_ms)
+{
+	long i;
+	for (i = 0; i < timeout_ms; i++) {
+		long r = sc(SYS_read, fd, (long)out, 1, 0, 0, 0);
+		if (r > 0)
+			return 1;
+		sleep_ms(1);
+	}
+	return 0;
+}
+
+static void rx_recv(const char *path, long total)
+{
+	long fd, got = 0;
+	int seq = 0;
+	unsigned char buf[244];   /* 240 payload + 4 header */
+	unsigned char hdr[4];
+	put("R");                  /* READY 握手 */
+	fd = xopen(path, O_WRONLY | O_CREAT | O_TRUNC);
+	if (fd < 0) {
+		put("Eopen\r\n");
+		return;
+	}
+	while (got < total) {
+		int c, len, want, x, ok = 1;
+		unsigned char xr = 0;
+		/* 同步帧头 'W' 'B' */
+		for (;;) {
+			if (!rx_read_byte(0, &hdr[0], 30000)) goto timeout;
+			if (hdr[0] != 'W') continue;
+			if (!rx_read_byte(0, &hdr[1], 1000)) goto timeout;
+			if (hdr[1] == 'B') break;
+		}
+		if (!rx_read_byte(0, &hdr[2], 1000)) goto timeout;  /* seq */
+		if (!rx_read_byte(0, &hdr[3], 1000)) goto timeout;  /* len */
+		len = hdr[3];
+		if (len < 1 || len > 240) { put("N?"); continue; }
+		want = len + 4;
+		for (c = 0; c < want; c++) {
+			if (!rx_read_byte(0, &buf[c], 1000)) goto timeout;
+		}
+		/* buf[0..3] = 重读的 W B seq len（校验用），buf[4..] = payload */
+		if (buf[0] != 'W' || buf[1] != 'B') { put("N?"); continue; }
+		for (c = 0; c < want; c++) xr ^= buf[c];
+		if (!rx_read_byte(0, (unsigned char *)&x, 1000)) goto timeout;
+		if ((unsigned char)x != xr || (int)buf[2] != seq) {
+			/* NAK: 让主机重传当前 seq */
+			put("N"); sc(SYS_write, 1, (long)&buf[2], 1, 0, 0, 0);
+			continue;
+		}
+		/* 校验 OK：写 payload */
+		{
+			long wrn = sc(SYS_write, fd, (long)&buf[4], (long)len, 0, 0, 0);
+			if (wrn != len) { put("Ewr\r\n"); sc(SYS_close, fd,0,0,0,0,0); return; }
+		}
+		got += len;
+		put("A"); sc(SYS_write, 1, (long)&buf[2], 1, 0, 0, 0);
+		seq++;
+		if (seq > 255) seq = 0;
+		continue;
+timeout:
+		put("T\r\n");
+		sc(SYS_close, fd, 0, 0, 0, 0, 0);
+		return;
+	}
+	{
+		char d = 'D';
+		sc(SYS_write, 1, (long)&d, 1, 0, 0, 0);
+		put("rx: done "); putd(got); nl();
+	}
+	sc(SYS_close, fd, 0, 0, 0, 0, 0);
+}
+
 static void help(void)
 {
 	put("WB64 debug shell (freestanding, PID1)\r\n");
@@ -362,8 +650,14 @@ static void help(void)
 	put("  mnt <src> <tgt> [fstype]   mount\r\n");
 	put("  sh [args]            run /bin/busybox sh (if it works)\r\n");
 	put("  exec <path> [args]   fork+exec any binary, wait result\r\n");
+	put("  rx <path> <size>     receive binary file over serial (ser_send.py)\r\n");
 	put("  pid                  show pid\r\n");
-	put("  reboot               reboot the board\r\n");
+	put("  lk                   reboot to LK/fastboot (SPMI 0x88F + WARM_RESET)\r\n");
+	put("  dw <phys> <val>      write 32-bit physical address (hex)\r\n");
+	put("  dr <phys>            read 32-bit physical address (hex)\r\n");
+	put("  ev [ms] [eventN]     dump input events (default 3000ms / event3)\r\n");
+	put("  fb <RRGGBB> [w] [h]  fill /dev/fb0 with a solid color\r\n");
+	put("  reboot [bootloader|recovery]  reboot (RESTART2 target -> LK/recovery)\r\n");
 }
 
 static void shell(void)
@@ -457,12 +751,135 @@ static void shell(void)
 				putd(run(av[1], &av[1]));
 				put(" <- exit\r\n");
 			}
+		} else if (!strcmp(av[0], "rx")) {
+			if (cnt < 3) {
+				put("usage: rx <path> <size>\r\n");
+			} else {
+				long sz = 0, j;
+				for (j = 0; av[2][j]; j++)
+					sz = sz * 10 + (av[2][j] - '0');
+				rx_recv(av[1], sz);
+			}
 		} else if (!strcmp(av[0], "pid")) {
 			putd(sc(SYS_getpid, 0, 0, 0, 0, 0, 0));
 			nl();
+		} else if (!strcmp(av[0], "lk")) {
+			/* v6: 直接 SPMI 写 0x88F + WARM_RESET 进 LK/fastboot */
+			reboot_lk();
+		} else if (!strcmp(av[0], "dw")) {
+			/* v6: dw <phys_hex> <val_hex> —— 单物理地址 32-bit 写 */
+			unsigned long pa = 0;
+			unsigned int vv = 0;
+			int h;
+			if (cnt < 3) {
+				put("usage: dw <phys> <val> (hex)\r\n");
+			} else {
+				for (h = 0; av[1][h]; h++) {
+					unsigned char cc = av[1][h];
+					unsigned int d;
+					if (cc >= '0' && cc <= '9') d = cc - '0';
+					else if (cc >= 'a' && cc <= 'f') d = cc - 'a' + 10;
+					else if (cc >= 'A' && cc <= 'F') d = cc - 'A' + 10;
+					else break;
+					pa = (pa << 4) | d;
+				}
+				for (h = 0; av[2][h]; h++) {
+					unsigned char cc = av[2][h];
+					unsigned int d;
+					if (cc >= '0' && cc <= '9') d = cc - '0';
+					else if (cc >= 'a' && cc <= 'f') d = cc - 'a' + 10;
+					else if (cc >= 'A' && cc <= 'F') d = cc - 'A' + 10;
+					else break;
+					vv = (vv << 4) | d;
+				}
+				putd(devmem_w(pa, vv));
+				nl();
+			}
+		} else if (!strcmp(av[0], "dr")) {
+			/* v8: dr <phys_hex> —— 单物理地址 32-bit 读 */
+			unsigned long pa = 0;
+			int h;
+			if (cnt < 2) {
+				put("usage: dr <phys> (hex)\r\n");
+			} else {
+				for (h = 0; av[1][h]; h++) {
+					unsigned char cc = av[1][h];
+					unsigned int d;
+					if (cc >= '0' && cc <= '9') d = cc - '0';
+					else if (cc >= 'a' && cc <= 'f') d = cc - 'a' + 10;
+					else if (cc >= 'A' && cc <= 'F') d = cc - 'A' + 10;
+					else break;
+					pa = (pa << 4) | d;
+				}
+				putd(devmem_r(pa));
+				nl();
+			}
+		} else if (!strcmp(av[0], "fb")) {
+			/* v10: fb <RRGGBB hex> [w] [h] —— 整屏填纯色 */
+			unsigned int col = 0;
+			long w = 480, h = 854;
+			int q;
+			if (cnt < 2) {
+				put("usage: fb <RRGGBB hex> [w] [h]\r\n");
+			} else {
+				for (q = 0; av[1][q]; q++) {
+					unsigned char cc = av[1][q];
+					unsigned int d;
+					if (cc >= '0' && cc <= '9') d = cc - '0';
+					else if (cc >= 'a' && cc <= 'f') d = cc - 'a' + 10;
+					else if (cc >= 'A' && cc <= 'F') d = cc - 'A' + 10;
+					else break;
+					col = (col << 4) | d;
+				}
+				if (cnt > 2) {
+					long t2 = 0;
+					for (q = 0; av[2][q] >= '0' && av[2][q] <= '9'; q++)
+						t2 = t2 * 10 + (av[2][q] - '0');
+					if (t2 > 0)
+						w = t2;
+				}
+				if (cnt > 3) {
+					long t3 = 0;
+					for (q = 0; av[3][q] >= '0' && av[3][q] <= '9'; q++)
+						t3 = t3 * 10 + (av[3][q] - '0');
+					if (t3 > 0)
+						h = t3;
+				}
+				fb_fill(col, w, h);
+			}
+		} else if (!strcmp(av[0], "ev")) {
+			/* v9: ev [ms] [eventN] —— 抓输入事件（默认 3000ms / event3） */
+			long ms2 = 3000;
+			const char *nd = "event3";
+			if (cnt > 1) {
+				long m2 = 0;
+				int h;
+				for (h = 0; av[1][h] >= '0' && av[1][h] <= '9'; h++)
+					m2 = m2 * 10 + (av[1][h] - '0');
+				if (m2 > 0)
+					ms2 = m2;
+			}
+			if (cnt > 2)
+				nd = av[2];
+			ev(ms2, nd);
 		} else if (!strcmp(av[0], "reboot")) {
+			/* v5: 支持 RESTART2 + mode target。
+			 * 无参数 = 普通 RESTART(0x1234567) 回系统（原行为）。
+			 * reboot bootloader -> RESTART2(0x85237620)+"bootloader"，
+			 *   触发 qcom_pon_reboot_mode_write 写 PMIC 0x88F=0x08 -> 进 LK/fastboot。
+			 * reboot recovery    -> 同理 target "recovery" -> 0x88F=0x04。 */
+			static const char target_bootloader[] = "bootloader";
+			static const char target_recovery[] = "recovery";
+			long target = 0;
+			if (cnt >= 2 && !strcmp(av[1], "bootloader"))
+				target = (long)target_bootloader;
+			else if (cnt >= 2 && !strcmp(av[1], "recovery"))
+				target = (long)target_recovery;
 			put("rebooting...\r\n");
-			sc(SYS_reboot, 0xfee1dead, 672274793, 0x1234567, 0, 0, 0);
+			if (target)
+				sc(SYS_reboot, 0xfee1dead, 672274793, 0x85237620, target, 0, 0);
+			else
+				sc(SYS_reboot, 0xfee1dead, 672274793, 0x1234567, 0, 0, 0);
 		} else {
 			put(av[0]);
 			put(": not found (try help)\r\n");
@@ -499,7 +916,7 @@ void _start(void)
 	{
 		long k = xopen("/dev/kmsg", O_WRONLY);
 		if (k >= 0) {
-			wr(k, "WB64INIT: v4 nonblock+guard entered, waiting for ttyGS0\r\n");
+			wr(k, "WB64INIT: v10 nonblock+guard+lpmic+dr+ev+fb entered, waiting for ttyGS0\r\n");
 			sc(SYS_close, k, 0, 0, 0, 0, 0);
 		}
 	}
