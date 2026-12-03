@@ -61,6 +61,44 @@
 #define O_TRUNC 01000
 #define O_NONBLOCK 04000
 
+/* ---- v11: 串口 raw 模式（rx 收二进制必须，见 rx_recv 注释） ---- */
+#define SYS_ioctl 29
+#define TCGETS 0x5401
+#define TCSETS 0x5402
+#define TCFLSH 0x540B
+
+/* asm-generic（arm64 用的就是这套，36 字节，无 ispeed/ospeed） */
+struct ktermios {
+	unsigned int c_iflag;
+	unsigned int c_oflag;
+	unsigned int c_cflag;
+	unsigned int c_lflag;
+	unsigned char c_line;
+	unsigned char c_cc[19];
+	unsigned char _pad[28];	/* 凑 64 字节，ioctl 多读几个字节无害 */
+};
+
+#define T_ICANON 0000002
+#define T_ECHO   0000010
+#define T_ECHOE  0000020
+#define T_ECHOK  0000040
+#define T_ECHONL 0000100
+#define T_ISIG   0000001
+#define T_IEXTEN 0100000
+#define T_IXON   0002000
+#define T_IXOFF  0010000
+#define T_IXANY  0004000
+#define T_ICRNL  0000400
+#define T_INLCR  0000100
+#define T_IGNCR  0000200
+#define T_ISTRIP 0000040
+#define T_BRKINT 0000002
+#define T_INPCK  0000020
+#define T_PARMRK 0000010
+#define T_OPOST  0000001
+#define T_VTIME  5	/* c_cc 下标 */
+#define T_VMIN   6
+
 /* ARM64: syscall number in x8, args in x0..x5 */
 static long sc(long n, long a, long b, long c, long d, long e, long f)
 {
@@ -555,7 +593,7 @@ static int split(char *s, char **v, int max)
 	return n;
 }
 
-/* ---- v10: rx <path> <size> —— 串口二进制收文件（freestanding） ----
+/* ---- v11: rx <path> <size> —— 串口二进制收文件（freestanding） ----
  * 协议（主机 ser_send.py <-> 设备 shell）：
  *   1) 主机发命令 "rx <path> <size>\n"，设备回 "R" (READY)
  *   2) 帧: 'W' 'B' seq(1B) len(1B) payload[len] xor(1B)
@@ -564,80 +602,133 @@ static int split(char *s, char **v, int max)
  *   3) 设备校验 OK -> 写文件, 回 'A' seq (ACK)
  *      校验错/序号错 -> 回 'N' seq (NAK)，主机重传该帧
  *   4) 收满 size 字节 -> 回 'D' (done)，关闭文件
- * 说明：rx 独占 fd 0 同步接收；此时 shell 不执行别的命令。
+ *
+ * v11 修复（2026-12-03）——之前 rx 一定卡死，三个独立原因：
+ *   a) 控制台 tty 处于 **canonical 模式**：read() 只在一整行（遇到换行）后才返回。
+ *      二进制流里没有换行 -> 第 3 个字节就读不动，永久阻塞。这就是"卡死"根因。
+ *   b) tty **IXON/IXOFF 开着**：payload 里出现 0x13(XOFF) 会直接把链路掐停。
+ *   c) tty **ECHO 开着**：设备把收到的字节回显给主机，主机会把这些回显
+ *      当成 ACK 解析，协议错乱。
+ *   -> 进入 rx 前用 ioctl(TCGETS/TCSETS) 切 raw（关 ICANON/ECHO/ISIG/IEXTEN/
+ *      IXON/IXOFF、关 OPOST、VMIN=0+VTIME=1），退出时原样恢复。
+ *   -> VMIN=0/VTIME=1 让 read 最多等 100ms 就返回 0，超时语义才真正生效。
+ *   -> 另外改成"按长度批量读"（rx_read_n），不再一字节一次 syscall。
  */
-static int rx_read_byte(long fd, unsigned char *out, long timeout_ms)
+static long rx_read_n(long fd, unsigned char *out, long n, long timeout_ms)
 {
-	long i;
-	for (i = 0; i < timeout_ms; i++) {
-		long r = sc(SYS_read, fd, (long)out, 1, 0, 0, 0);
-		if (r > 0)
-			return 1;
-		sleep_ms(1);
+	long got = 0, waited = 0;
+	while (got < n && waited < timeout_ms) {
+		long r = sc(SYS_read, fd, (long)(out + got), n - got, 0, 0, 0);
+		if (r > 0) {
+			got += r;
+			waited = 0;
+			continue;
+		}
+		waited += 100;	/* VTIME=1 -> 每次空读约 100ms */
 	}
-	return 0;
+	return got;
 }
 
 static void rx_recv(const char *path, long total)
 {
 	long fd, got = 0;
 	int seq = 0;
-	unsigned char buf[244];   /* 240 payload + 4 header */
+	unsigned char buf[244];
 	unsigned char hdr[4];
-	put("R");                  /* READY 握手 */
+	struct ktermios t;
+	unsigned int s_iflag = 0, s_oflag = 0, s_lflag = 0;
+	unsigned char s_vtime = 0, s_vmin = 0;
+	int raw_ok = 0;
+
+	/* 切 raw 模式（失败也继续，但会拿不到数据 -> 走超时退出） */
+	if (sc(SYS_ioctl, 0, TCGETS, (long)&t, 0, 0, 0) == 0) {
+		s_iflag = t.c_iflag;
+		s_oflag = t.c_oflag;
+		s_lflag = t.c_lflag;
+		s_vtime = t.c_cc[T_VTIME];
+		s_vmin = t.c_cc[T_VMIN];
+		t.c_lflag &= ~(unsigned int)(T_ICANON | T_ECHO | T_ECHOE | T_ECHOK |
+					     T_ECHONL | T_ISIG | T_IEXTEN);
+		t.c_iflag &= ~(unsigned int)(T_IXON | T_IXOFF | T_IXANY | T_ICRNL |
+					     T_INLCR | T_IGNCR | T_ISTRIP | T_BRKINT |
+					     T_INPCK | T_PARMRK);
+		t.c_oflag &= ~(unsigned int)T_OPOST;
+		t.c_cc[T_VMIN] = 0;
+		t.c_cc[T_VTIME] = 1;
+		if (sc(SYS_ioctl, 0, TCSETS, (long)&t, 0, 0, 0) == 0) {
+			raw_ok = 1;
+			sc(SYS_ioctl, 0, TCFLSH, 0, 0, 0, 0);	/* 丢掉残留的输入 */
+		} else {
+			put("!raw\r\n");
+		}
+	} else {
+		put("!tcgets\r\n");
+	}
+
 	fd = xopen(path, O_WRONLY | O_CREAT | O_TRUNC);
 	if (fd < 0) {
 		put("Eopen\r\n");
-		return;
+		goto restore;
 	}
+	put("R");		/* READY 握手 */
 	while (got < total) {
-		int c, len, want, x, ok = 1;
-		unsigned char xr = 0;
-		/* 同步帧头 'W' 'B' */
-		for (;;) {
-			if (!rx_read_byte(0, &hdr[0], 30000)) goto timeout;
-			if (hdr[0] != 'W') continue;
-			if (!rx_read_byte(0, &hdr[1], 1000)) goto timeout;
-			if (hdr[1] == 'B') break;
+		int c, len;
+		unsigned char xr = 0, x;
+		/* 同步帧头 'W' 'B'：15 秒总超时（不是每字节重置） */
+		{
+			long left = 15000;
+			int synced = 0;
+			while (left > 0 && !synced) {
+				if (rx_read_n(0, hdr, 1, 500) < 1) { left -= 500; continue; }
+				left -= 100;
+				if (hdr[0] != 'W') continue;
+				if (rx_read_n(0, hdr + 1, 1, 500) < 1) { left -= 500; continue; }
+				left -= 100;
+				if (hdr[1] == 'B') synced = 1;
+			}
+			if (!synced) goto timeout;
 		}
-		if (!rx_read_byte(0, &hdr[2], 1000)) goto timeout;  /* seq */
-		if (!rx_read_byte(0, &hdr[3], 1000)) goto timeout;  /* len */
+		if (rx_read_n(0, hdr + 2, 2, 3000) < 2) goto timeout;	/* seq + len */
 		len = hdr[3];
 		if (len < 1 || len > 240) { put("N?"); continue; }
-		want = len + 4;
-		for (c = 0; c < want; c++) {
-			if (!rx_read_byte(0, &buf[c], 1000)) goto timeout;
-		}
-		/* buf[0..3] = 重读的 W B seq len（校验用），buf[4..] = payload */
-		if (buf[0] != 'W' || buf[1] != 'B') { put("N?"); continue; }
-		for (c = 0; c < want; c++) xr ^= buf[c];
-		if (!rx_read_byte(0, (unsigned char *)&x, 1000)) goto timeout;
-		if ((unsigned char)x != xr || (int)buf[2] != seq) {
-			/* NAK: 让主机重传当前 seq */
-			put("N"); sc(SYS_write, 1, (long)&buf[2], 1, 0, 0, 0);
+		/* 一次读满 payload[len] + xor(1) */
+		if (rx_read_n(0, buf, (long)len + 1, 3000) < (long)len + 1) goto timeout;
+		for (c = 0; c < 4; c++) xr ^= hdr[c];
+		for (c = 0; c < len; c++) xr ^= buf[c];
+		x = buf[len];
+		if (x != xr || (int)hdr[2] != (seq & 0xFF)) {
+			put("N"); sc(SYS_write, 1, (long)&hdr[2], 1, 0, 0, 0);	/* NAK */
 			continue;
 		}
-		/* 校验 OK：写 payload */
 		{
-			long wrn = sc(SYS_write, fd, (long)&buf[4], (long)len, 0, 0, 0);
-			if (wrn != len) { put("Ewr\r\n"); sc(SYS_close, fd,0,0,0,0,0); return; }
+			long wrn = sc(SYS_write, fd, (long)buf, (long)len, 0, 0, 0);
+			if (wrn != len) { put("Ewr\r\n"); goto out; }
 		}
 		got += len;
-		put("A"); sc(SYS_write, 1, (long)&buf[2], 1, 0, 0, 0);
+		put("A"); sc(SYS_write, 1, (long)&hdr[2], 1, 0, 0, 0);	/* ACK */
 		seq++;
 		if (seq > 255) seq = 0;
 		continue;
 timeout:
 		put("T\r\n");
-		sc(SYS_close, fd, 0, 0, 0, 0, 0);
-		return;
+		goto out;
 	}
 	{
 		char d = 'D';
 		sc(SYS_write, 1, (long)&d, 1, 0, 0, 0);
 		put("rx: done "); putd(got); nl();
 	}
+out:
 	sc(SYS_close, fd, 0, 0, 0, 0, 0);
+restore:
+	if (raw_ok) {
+		t.c_iflag = s_iflag;
+		t.c_oflag = s_oflag;
+		t.c_lflag = s_lflag;
+		t.c_cc[T_VTIME] = s_vtime;
+		t.c_cc[T_VMIN] = s_vmin;
+		sc(SYS_ioctl, 0, TCSETS, (long)&t, 0, 0, 0);
+	}
 }
 
 static void help(void)
