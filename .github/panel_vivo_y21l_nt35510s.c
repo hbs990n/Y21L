@@ -296,7 +296,6 @@ static void vivo_y21l_dump(struct vivo_y21l *ctx, const char *tag)
 {
 	struct device *dev = &ctx->dsi->dev;
 	void __iomem *m = ctx->mdp;
-	void __iomem *d = ctx->dsi_regs;
 	int i;
 	static const struct { const char *n; unsigned int off; } pp[] = {
 		{ "VIG0", 0x04000 }, { "RGB0", 0x14000 },
@@ -304,46 +303,37 @@ static void vivo_y21l_dump(struct vivo_y21l *ctx, const char *tag)
 	};
 
 	if (!m) {
-		dev_info(dev, "WB48 %s no mdp iomem\n", tag);
+		dev_info(dev, "WB49 %s no mdp iomem\n", tag);
 		return;
 	}
-	dev_info(dev, "WB48 %s MDP ifsel=%#x ctlop=%#x layer0=%#x layer1=%#x mdpen=%#x mdpst=%#x\n",
+	/* v49: INTF1 寄存器块读会卡死总线（只写块），不再读取。
+	 * DSI 侧寄存器可由 debugfs dri/0/kms 安全 dump（已验证）。 */
+	dev_info(dev, "WB49 %s MDP ifsel=%#x ctlop=%#x layer0=%#x layer1=%#x "
+		 "intren=%#x intrst=%#x\n",
 		 tag, readl(m + 0x004), readl(m + 0x1014), readl(m + 0x1000),
 		 readl(m + 0x1004), readl(m + 0x010), readl(m + 0x014));
-	dev_info(dev, "WB48 %s LM0 blend=%#x outsz=%#x\n",
+	dev_info(dev, "WB49 %s LM0 blend=%#x outsz=%#x\n",
 		 tag, readl(m + 0x44000), readl(m + 0x44004));
-	dev_info(dev, "WB48 %s INTF1 en=%#x cfg=%#x hsync=%#x vper=%#x vlen=%#x "
-		 "dhctl=%#x vstart=%#x vend=%#x pfmt=%#x fcen=%#x fc=%u ln=%u\n",
-		 tag, readl(m + 0x6a800), readl(m + 0x6a804), readl(m + 0x6a808),
-		 readl(m + 0x6a80c), readl(m + 0x6a814), readl(m + 0x6a83c),
-		 readl(m + 0x6a81c), readl(m + 0x6a824), readl(m + 0x6a890),
-		 readl(m + 0x6a8a8), readl(m + 0x6a8ac), readl(m + 0x6a8b0));
 	for (i = 0; i < 4; i++)
-		dev_info(dev, "WB48 %s %s ssz=%#x osz=%#x addr=%#x cur=%#x fmt=%#x op=%#x fetch=%#x\n",
+		dev_info(dev, "WB49 %s %s ssz=%#x isz=%#x osz=%#x addr=%#x cur=%#x "
+			 "stride=%#x fmt=%#x op=%#x fetch=%#x\n",
 			 tag, pp[i].n,
-			 readl(m + pp[i].off + 0x000), readl(m + pp[i].off + 0x00c),
-			 readl(m + pp[i].off + 0x014), readl(m + pp[i].off + 0x0a4),
+			 readl(m + pp[i].off + 0x000), readl(m + pp[i].off + 0x004),
+			 readl(m + pp[i].off + 0x00c), readl(m + pp[i].off + 0x014),
+			 readl(m + pp[i].off + 0x0a4), readl(m + pp[i].off + 0x024),
 			 readl(m + pp[i].off + 0x030), readl(m + pp[i].off + 0x038),
 			 readl(m + pp[i].off + 0x048));
-	if (!d) {
-		dev_info(dev, "WB48 %s no dsi iomem\n", tag);
-		return;
-	}
-	dev_info(dev, "WB48 %s DSI ctrl=%#x vid=%#x ah=%#x av=%#x tot=%#x ahs=%#x "
-		 "vpos=%#x st=%#x fifo=%#x emask=%#x intctl=%#x clk=%#x flush=%#x dbmode=%#x\n",
-		 tag, readl(d + 0x004), readl(d + 0x010), readl(d + 0x024),
-		 readl(d + 0x028), readl(d + 0x02c), readl(d + 0x030),
-		 readl(d + 0x038), readl(d + 0x008), readl(d + 0x00c),
-		 readl(d + 0x10c), readl(d + 0x110), readl(d + 0x11c),
-		 readl(d + 0x1e4), readl(d + 0x1e8));
 }
 
 static void vivo_y21l_dbg_work(struct work_struct *work)
 {
 	struct vivo_y21l *ctx = container_of(to_delayed_work(work),
 					     struct vivo_y21l, dbg_work);
+	u8 pm = 0;
+	int r;
 
-	dev_info(&ctx->dsi->dev, "WB48 work start\n");
+	r = mipi_dsi_dcs_read(ctx->dsi, 0x0a, &pm, 1);
+	dev_info(&ctx->dsi->dev, "WB49 work start, rdpm ret=%d val=%#x\n", r, pm);
 	vivo_y21l_dump(ctx, "a");
 	msleep(500);
 	vivo_y21l_dump(ctx, "b");
@@ -362,7 +352,7 @@ static int vivo_y21l_probe(struct mipi_dsi_device *dsi)
 	ctx->mdp = devm_ioremap(dev, Y21L_MDP_PHYS, Y21L_MDP_SIZE);
 	ctx->dsi_regs = devm_ioremap(dev, Y21L_DSI_PHYS, Y21L_DSI_SIZE);
 	INIT_DELAYED_WORK(&ctx->dbg_work, vivo_y21l_dbg_work);
-	dev_info(dev, "WB48 ioremap mdp=%p dsi=%p\n", ctx->mdp, ctx->dsi_regs);
+	dev_info(dev, "WB49 ioremap mdp=%p dsi=%p\n", ctx->mdp, ctx->dsi_regs);
 
 	ctx->vdd = devm_regulator_get(dev, "vdd");
 	if (IS_ERR(ctx->vdd))
