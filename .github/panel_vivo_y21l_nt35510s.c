@@ -301,9 +301,11 @@ static int vivo_y21l_probe(struct mipi_dsi_device *dsi)
 
 	drm_panel_add(&ctx->panel);
 
-	/* v39: 原厂是 cmd mode，但主线 msm 的 cmd mode 在无 TE 时提交无法完成
-	 * （flip_done timeout），先按 video sync-pulse 模式跑。 */
-	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_SYNC_PULSE;
+	/* v45: 改回原厂命令模式（原厂 cmdline: qcom,mdss_dsi_nt35510s_fwvga_cmd）。
+	 * v39 失败的真因是主线 dsi_ctrl_enable() 写死 DSI_TRIG_CTRL_TE，而这颗屏
+	 * 没有专用 TE pin（原厂 dump TRIG_CTRL=0x8000，TE=0）→ 等一个永不来的 TE。
+	 * v45 patch_cmdmode 已让 cmd mode 去掉 TE、走 MDP SW trigger，故清掉 VIDEO 位。 */
+	dsi->mode_flags = 0;   /* command mode: 不设 MIPI_DSI_MODE_VIDEO */
 	dsi->format = MIPI_DSI_FMT_RGB888;
 	dsi->lanes = 2;
 
