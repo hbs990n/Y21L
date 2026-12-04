@@ -36,6 +36,34 @@ jobs:
           sudo pip3 install --break-system-packages /tmp/pmbootstrap
           pmbootstrap --version
 
+      # ===== 落盘缓存：增量构建核心 =====
+      # GitHub Actions 每次都是全新 runner，不挂缓存的话 ccache、已编译 apk、
+      # 下载的源码全部丢失，每次只能全量重编。
+      # 拆成 restore/save 两步 + save 用 if:always()：即使本次编译失败，
+      # 已经编出的目标文件也会落盘，下次继续复用（只重编改动的部分）。
+      - name: 恢复编译缓存（ccache + 已编译包 + 源码，增量构建）
+        id: cache-pmos
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.local/var/pmbootstrap/cache_ccache
+            ~/.local/var/pmbootstrap/cache_distfiles
+            ~/.local/var/pmbootstrap/packages
+            ~/.local/share/pmbootstrap/packages
+            ~/.cache/ccache
+          key: pmos-y23l-build-${{ github.run_id }}
+          restore-keys: |
+            pmos-y23l-build-
+
+      - name: 缓存命中报告
+        run: |
+          echo "cache hit: ${{ steps.cache-pmos.outputs.cache-hit }}"
+          echo "===== ccache 现状 ====="
+          CCACHE_DIR=~/.local/var/pmbootstrap/cache_ccache ccache -s 2>/dev/null || true
+          echo "===== 已编译包 ====="
+          find ~/.local/share/pmbootstrap/packages ~/.local/var/pmbootstrap/packages \
+            -name '*.apk' 2>/dev/null | head -20 || true
+
       - name: 克隆 pmaports
         run: |
           set -e
@@ -96,12 +124,24 @@ jobs:
           echo "===== device-vivo-y23l sha512sums ====="
           sed -n '/^sha512sums=/,/^"/p' /tmp/pmaports/device/testing/device-vivo-y23l/APKBUILD | head -6
 
-      - name: 编译内核包（含面板/DTS/补丁链，约 40-90 分钟）
+      - name: 编译内核包（含面板/DTS/补丁链，缓存命中时仅增量重编）
         run: |
-          set -e
-          pmbootstrap -y --aports /tmp/pmaports build linux-vivo-y23l
-          ls -l /root/.local/share/pmbootstrap/packages/*/ 2>/dev/null || \
-            ls -l ~/.local/share/pmbootstrap/packages/*/ 2>/dev/null || true
+          set +e
+          # --lax: 跳过 strict 模式默认的 Zapping buildroots，保留 chroot 构建环境，
+          #         配合 ccache 缓存实现增量编译（源码没变的目标文件不重编）。
+          pmbootstrap -y --lax --aports /tmp/pmaports build linux-vivo-y23l
+          RC=$?
+          echo "===== build exit code: $RC ====="
+          if [ "$RC" -ne 0 ]; then
+            echo "===== pmbootstrap log（真实编译错误在这里）====="
+            pmbootstrap -y --aports /tmp/pmaports log 2>/dev/null | tail -200
+            echo "===== 直接读 log.txt ====="
+            tail -200 ~/.local/var/pmbootstrap/log.txt 2>/dev/null || true
+            exit "$RC"
+          fi
+          echo "===== 已编译包 ====="
+          ls -l ~/.local/share/pmbootstrap/packages/*/ 2>/dev/null || \
+            ls -l ~/.local/var/pmbootstrap/packages/*/ 2>/dev/null || true
 
       - name: 生成镜像
         run: |
@@ -120,3 +160,18 @@ jobs:
             /tmp/pmos-export/*
           if-no-files-found: warn
           retention-days: 14
+
+      # 无论成功失败都落盘：失败时已编出的目标文件/ccache 也保留，
+      # 下次 run 通过 restore-keys 恢复，实现增量（只重编改动内容）。
+      - name: 落盘编译缓存（always，供下次增量构建）
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.local/var/pmbootstrap/cache_ccache
+            ~/.local/var/pmbootstrap/cache_distfiles
+            ~/.local/var/pmbootstrap/packages
+            ~/.local/share/pmbootstrap/packages
+            ~/.cache/ccache
+          key: pmos-y23l-build-${{ github.run_id }}
