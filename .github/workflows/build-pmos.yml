@@ -64,7 +64,12 @@ jobs:
       - name: pmbootstrap 配置
         run: |
           set -e
-          export PMB_ARGS="-y --aports /tmp/pmaports"
+          # pmbootstrap v3 必须先 init 生成 ~/.config/pmbootstrap_v3.cfg，
+          # 否则后续 config/build/install 全部报 "Run 'pmbootstrap init' first"。
+          # 官方 CI 做法：yes '' 管道喂空行，全部用默认值（device 随后覆盖）。
+          yes '' | pmbootstrap -y --aports /tmp/pmaports init
+          echo "===== cfg after init ====="
+          cat ~/.config/pmbootstrap_v3.cfg 2>/dev/null || cat ~/.config/pmbootstrap.cfg 2>/dev/null || true
           pmbootstrap -y --aports /tmp/pmaports config device vivo-y23l
           pmbootstrap -y --aports /tmp/pmaports config ui "${{ github.event.inputs.ui }}"
           pmbootstrap -y --aports /tmp/pmaports config user pmos
