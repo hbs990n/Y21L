@@ -1,0 +1,112 @@
+name: build-pmos-vivo-y23l
+
+# pmOS（postmarketOS/Nura）rootfs 镜像构建：在 Actions 里跑 pmbootstrap，
+# 注入我们自己的 device-vivo-y23l / linux-vivo-y23l 两个 aport，
+# 产出可直接刷机的镜像（rootfs img + boot.img），只上传 artifact。
+on:
+  workflow_dispatch:
+    inputs:
+      ui:
+        description: "pmOS UI (none / xfce4 / phosh / plasma-mobile)"
+        required: false
+        default: "none"
+      password:
+        description: "user password for the image"
+        required: false
+        default: "147147"
+
+permissions:
+  contents: read
+
+jobs:
+  pmos:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - name: Checkout（拿 pmos/ 下的 aport 与 .github 下的内核源文件）
+        uses: actions/checkout@v4
+
+      - name: 安装 pmbootstrap 与依赖
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git python3 python3-pip qemu-user-static binfmt-support
+          git clone --depth 1 https://gitlab.postmarketos.org/postMarketOS/pmbootstrap.git /tmp/pmbootstrap
+          sudo pip3 install --break-system-packages /tmp/pmbootstrap
+          pmbootstrap --version
+
+      - name: 克隆 pmaports
+        run: |
+          set -e
+          git clone --depth 1 https://gitlab.postmarketos.org/postMarketOS/pmaports.git /tmp/pmaports
+          ls /tmp/pmaports | head
+
+      - name: 注入 vivo-y23l 设备包与内核包
+        run: |
+          set -e
+          A=/tmp/pmaports/device/testing
+          rm -rf "$A/device-vivo-y23l" "$A/linux-vivo-y23l"
+          cp -r pmos/device-vivo-y23l "$A/"
+          cp -r pmos/linux-vivo-y23l "$A/"
+          # 内核包 source= 引用的本地文件（都来自我们已验证的 v54 构建链）
+          cp .github/panel_vivo_y21l_nt35510s.c \
+             .github/patch_lkalign_v53.py \
+             .github/patch_eot_clk_v54.py \
+             .github/patch_goodix_v37.py \
+             "$A/linux-vivo-y23l/"
+          cp .github/dts/msm8916-vivo-y23l-v41.dts "$A/linux-vivo-y23l/"
+          echo "===== linux-vivo-y23l aport ====="
+          ls -l "$A/linux-vivo-y23l/"
+          echo "===== device-vivo-y23l aport ====="
+          ls -l "$A/device-vivo-y23l/"
+
+      - name: pmbootstrap 配置
+        run: |
+          set -e
+          export PMB_ARGS="-y --aports /tmp/pmaports"
+          pmbootstrap -y --aports /tmp/pmaports config device vivo-y23l
+          pmbootstrap -y --aports /tmp/pmaports config ui "${{ github.event.inputs.ui }}"
+          pmbootstrap -y --aports /tmp/pmaports config user pmos
+          pmbootstrap -y --aports /tmp/pmaports config hostname vivo-y23l
+          pmbootstrap -y --aports /tmp/pmaports config extra_space 0
+          pmbootstrap -y --aports /tmp/pmaports config ssh_keys false
+          echo "===== config ====="
+          pmbootstrap config device
+          pmbootstrap config ui
+          pmbootstrap config aports
+
+      - name: 计算 aport checksum
+        run: |
+          set -e
+          pmbootstrap -y --aports /tmp/pmaports checksum device-vivo-y23l
+          pmbootstrap -y --aports /tmp/pmaports checksum linux-vivo-y23l || true
+          echo "===== linux-vivo-y23l sha512sums ====="
+          sed -n '/^sha512sums=/,/^"/p' /tmp/pmaports/device/testing/linux-vivo-y23l/APKBUILD | head -10
+          echo "===== device-vivo-y23l sha512sums ====="
+          sed -n '/^sha512sums=/,/^"/p' /tmp/pmaports/device/testing/device-vivo-y23l/APKBUILD | head -6
+
+      - name: 编译内核包（含面板/DTS/补丁链，约 40-90 分钟）
+        run: |
+          set -e
+          pmbootstrap -y --aports /tmp/pmaports build linux-vivo-y23l
+          ls -l /root/.local/share/pmbootstrap/packages/*/ 2>/dev/null || \
+            ls -l ~/.local/share/pmbootstrap/packages/*/ 2>/dev/null || true
+
+      - name: 生成镜像
+        run: |
+          set -e
+          pmbootstrap -y --aports /tmp/pmaports install --password "${{ github.event.inputs.password }}"
+          echo "===== install done, exporting ====="
+          rm -rf /tmp/pmos-export
+          pmbootstrap -y --aports /tmp/pmaports export /tmp/pmos-export || true
+          ls -lR /tmp/pmos-export | head -60
+
+      - name: 上传镜像产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: pmos-vivo-y23l-images
+          path: |
+            /tmp/pmos-export/*
+          if-no-files-found: warn
+          retention-days: 14
