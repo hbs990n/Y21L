@@ -39,7 +39,12 @@ jobs:
       - name: 克隆 pmaports
         run: |
           set -e
-          git clone --depth 1 https://gitlab.postmarketos.org/postMarketOS/pmaports.git /tmp/pmaports
+          # pmbootstrap 3.13 已迁到 Nura，硬性校验 pmaports 的 git remote
+          # 必须是 gitlab.nura.eco/nura/pmaports.git，旧 postmarketos.org 地址
+          # 重定向后路径不匹配会导致 init 报 "could not find remote name"。
+          git clone --depth 1 https://gitlab.nura.eco/nura/pmaports.git /tmp/pmaports
+          git -C /tmp/pmaports remote set-url origin https://gitlab.nura.eco/nura/pmaports.git
+          echo "remote: $(git -C /tmp/pmaports remote get-url origin)"
           ls /tmp/pmaports | head
 
       - name: 注入 vivo-y23l 设备包与内核包
