@@ -19,6 +19,7 @@ options="
 "
 makedepends="
 	bison
+	bash
 	clang
 	elfutils-dev
 	findutils
