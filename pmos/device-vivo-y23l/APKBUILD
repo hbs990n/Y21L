@@ -1,0 +1,40 @@
+# Maintainer: hbs990n <hbs990n@users.noreply.github.com>
+pkgname=device-vivo-y23l
+pkgver=0.1
+pkgrel=0
+pkgdesc="Vivo Y21L/Y23L (msm8916) mainline device package"
+url="https://github.com/hbs990n/Y21L"
+arch="aarch64"
+license="MIT"
+options="!check !archcheck"
+depends="
+	firmware-qcom-adreno-a300
+	msm-firmware-loader
+	mkbootimg
+	postmarketos-base
+	soc-qcom-msm8916
+"
+makedepends="devicepkg-dev"
+source="
+	deviceinfo
+	modules-initfs
+"
+subpackages="
+	$pkgname-kernel:kernel_mainline
+"
+
+build() {
+	devicepkg_build $startdir $pkgname
+}
+
+package() {
+	devicepkg_package $startdir $pkgname
+}
+
+kernel_mainline() {
+	pkgdesc="Mainline kernel for Vivo Y21L/Y23L"
+	depends="linux-vivo-y23l"
+	devicepkg_subpackage_kernel $startdir $pkgname $subpkgname
+}
+
+sha512sums=""
