@@ -165,8 +165,14 @@ jobs:
 
       - name: 生成镜像
         run: |
-          set -e
+          set +e
           pmbootstrap -y --aports /tmp/pmaports install --password "${{ github.event.inputs.password }}"
+          RC=$?
+          if [ "$RC" -ne 0 ]; then
+            echo "===== install 失败，真实错误（log.txt 尾部）====="
+            tail -200 ~/.local/var/pmbootstrap/log.txt 2>/dev/null || true
+            exit "$RC"
+          fi
           echo "===== install done, exporting ====="
           rm -rf /tmp/pmos-export
           pmbootstrap -y --aports /tmp/pmaports export /tmp/pmos-export || true
