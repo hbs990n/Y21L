@@ -1,0 +1,193 @@
+# Kernel for Vivo Y21L / Y23L (msm8916, NT35510s FWVGA panel)
+# Source: msm8916-mainline fork, same tree/branch used by our v54 video-mode builds.
+# Patch chain injected in prepare(): NT35510s panel driver + vivo-y23l DTS +
+# v53 LK-register alignment + v54 EOT/clock + v37 goodix cap-key mapping.
+maintainer="hbs990n <hbs990n@users.noreply.github.com>"
+_flavor="vivo-y23l"
+pkgname=linux-$_flavor
+pkgver=7.0.0
+pkgrel=0
+pkgdesc="Mainline kernel for Vivo Y21L/Y23L (msm8916, video-mode DSI panel)"
+arch="aarch64"
+url="https://github.com/msm8916-mainline/linux"
+license="GPL-2.0-only"
+options="
+	!check
+	!strip
+	!tracedeps
+	pmb:cross-native
+"
+makedepends="
+	bison
+	clang
+	elfutils-dev
+	findutils
+	flex
+	linux-headers
+	lld
+	llvm
+	openssl-dev
+	pahole
+	perl
+	postmarketos-installkernel
+	python3
+	zstd
+"
+
+source="
+	$pkgname-$pkgver.tar.gz::https://github.com/msm8916-mainline/linux/archive/refs/heads/wip/msm8916/7.0.tar.gz
+	panel_vivo_y21l_nt35510s.c
+	msm8916-vivo-y23l-v41.dts
+	patch_lkalign_v53.py
+	patch_eot_clk_v54.py
+	patch_goodix_v37.py
+"
+
+prepare() {
+	# GitHub archive directory name varies (linux-7.0 or linux-wip-msm8916-7.0)
+	local bd
+	for bd in "$srcdir"/linux-wip-msm8916-7.0 "$srcdir"/linux-7.0; do
+		if [ -d "$bd" ]; then
+			builddir="$bd"
+			break
+		fi
+	done
+	if [ ! -d "$builddir" ]; then
+		error "kernel source dir not found under $srcdir"
+		return 1
+	fi
+
+	# 1) NT35510s panel driver (v41)
+	cp "$srcdir"/panel_vivo_y21l_nt35510s.c \
+		"$builddir"/drivers/gpu/drm/panel/panel-vivo-y21l-nt35510s.c
+	printf '%b\n' '' \
+		'config DRM_PANEL_VIVO_Y21L' \
+		'\ttristate "Vivo Y21L / Y23L NT35510s DSI panel"' \
+		'\tdepends on OF' \
+		'\tdepends on DRM_MIPI_DSI' \
+		'\thelp' \
+		'\t  Say Y here to enable the Novatek NT35510s FW VGA (480x854)' \
+		'\t  DSI panel found in the Vivo Y21L / Y23L smartphone.' \
+		>> "$builddir"/drivers/gpu/drm/panel/Kconfig
+	echo 'obj-$(CONFIG_DRM_PANEL_VIVO_Y21L) += panel-vivo-y21l-nt35510s.o' \
+		>> "$builddir"/drivers/gpu/drm/panel/Makefile
+
+	# 2) vivo-y23l device tree
+	cp "$srcdir"/msm8916-vivo-y23l-v41.dts \
+		"$builddir"/arch/arm64/boot/dts/qcom/msm8916-vivo-y23l.dts
+	echo 'dtb-$(CONFIG_ARCH_QCOM)	+= msm8916-vivo-y23l.dtb' \
+		>> "$builddir"/arch/arm64/boot/dts/qcom/Makefile
+
+	# 3) proven register patch chain (same as our v54 build)
+	python3 "$srcdir"/patch_lkalign_v53.py "$builddir"
+	python3 "$srcdir"/patch_eot_clk_v54.py "$builddir"
+	python3 "$srcdir"/patch_goodix_v37.py \
+		"$builddir"/drivers/input/touchscreen/goodix.c
+
+	# 4) config
+	make ARCH=arm64 LLVM=1 msm8916_defconfig
+	./scripts/config \
+		--enable CONFIG_BLK_DEV_INITRD \
+		--enable CONFIG_RD_GZIP \
+		--enable CONFIG_DEVTMPFS \
+		--enable CONFIG_DEVTMPFS_MOUNT \
+		--enable CONFIG_TMPFS \
+		--enable CONFIG_EXT4_FS \
+		--enable CONFIG_EXT4_USE_FOR_EXT2 \
+		--enable CONFIG_VT \
+		--enable CONFIG_VT_CONSOLE \
+		--enable CONFIG_DUMMY_CONSOLE \
+		--enable CONFIG_FB \
+		--enable CONFIG_FB_SIMPLE \
+		--enable CONFIG_FRAMEBUFFER_CONSOLE \
+		--enable CONFIG_INPUT_EVDEV \
+		--enable CONFIG_INPUT_TOUCHSCREEN \
+		--enable CONFIG_TOUCHSCREEN_GOODIX \
+		--enable CONFIG_RMI4_CORE \
+		--enable CONFIG_RMI4_I2C \
+		--enable CONFIG_RMI4_F11 \
+		--enable CONFIG_RMI4_F12 \
+		--enable CONFIG_RMI4_F1A \
+		--enable CONFIG_PSTORE \
+		--enable CONFIG_PSTORE_RAM \
+		--enable CONFIG_PSTORE_CONSOLE \
+		--enable CONFIG_PSTORE_PMSG \
+		--enable CONFIG_MMC_SDHCI_MSM \
+		--enable CONFIG_MMC_BLOCK \
+		--enable CONFIG_DRM \
+		--enable CONFIG_DRM_KMS_HELPER \
+		--enable CONFIG_DRM_MIPI_DSI \
+		--enable CONFIG_DRM_MSM \
+		--enable CONFIG_DRM_MSM_MDP5 \
+		--enable CONFIG_DRM_MSM_DSI \
+		--enable CONFIG_DRM_MSM_DSI_28NM_PHY \
+		--enable CONFIG_DRM_PANEL \
+		--enable CONFIG_DRM_PANEL_VIVO_Y21L \
+		--disable CONFIG_DRM_FBDEV_EMULATION \
+		--enable CONFIG_IOMMU_SUPPORT \
+		--enable CONFIG_IOMMU_IO_PGTABLE_LPAE \
+		--enable CONFIG_QCOM_IOMMU \
+		--enable CONFIG_BACKLIGHT_CLASS_DEVICE \
+		--enable CONFIG_BACKLIGHT_PWM \
+		--enable CONFIG_PWM \
+		--enable CONFIG_LEDS_CLASS \
+		--enable CONFIG_LEDS_QCOM_LPG \
+		--disable CONFIG_SERIAL_EARLYCON \
+		--enable CONFIG_SERIAL_MSM \
+		--enable CONFIG_SERIAL_MSM_CONSOLE \
+		--enable CONFIG_USB_GADGET \
+		--enable CONFIG_USB_CHIPIDEA \
+		--enable CONFIG_USB_CHIPIDEA_UDC \
+		--enable CONFIG_USB_LIBCOMPOSITE \
+		--enable CONFIG_USB_CONFIGFS \
+		--enable CONFIG_USB_F_RNDIS \
+		--enable CONFIG_USB_F_ECM \
+		--enable CONFIG_USB_CONFIGFS_RNDIS \
+		--enable CONFIG_USB_CONFIGFS_ECM \
+		--disable CONFIG_USB_G_SERIAL \
+		--enable CONFIG_DYNAMIC_DEBUG \
+		--disable CONFIG_STRICT_DEVMEM \
+		--disable CONFIG_IO_STRICT_DEVMEM \
+		--set-val CONFIG_LOG_BUF_SHIFT 19
+	make ARCH=arm64 LLVM=1 olddefconfig
+
+	echo "===== config sanity ====="
+	for k in CONFIG_DRM_MSM CONFIG_DRM_MSM_DSI CONFIG_DRM_MSM_DSI_28NM_PHY \
+		 CONFIG_DRM_PANEL_VIVO_Y21L CONFIG_QCOM_IOMMU CONFIG_SERIAL_MSM_CONSOLE \
+		 CONFIG_MMC_SDHCI_MSM CONFIG_EXT4_FS CONFIG_USB_CONFIGFS_RNDIS; do
+		grep -q "^$k=y" .config || { echo "FATAL: $k not enabled"; return 1; }
+	done
+	grep -q "MSM8916_VIVO_Y23L\|vivo,y23l" arch/arm64/boot/dts/qcom/msm8916-vivo-y23l.dts
+}
+
+build() {
+	unset LDFLAGS
+	make ARCH="arm64" LLVM=1 HOSTLDFLAGS="-fuse-ld=lld" \
+		KBUILD_BUILD_VERSION=$((pkgrel + 1 ))
+}
+
+package() {
+	mkdir -p "$pkgdir"/boot
+
+	if [ -f "$builddir"/arch/arm64/boot/Image.gz ]; then
+		install -Dm644 "$builddir"/arch/arm64/boot/Image.gz \
+			"$pkgdir"/boot/vmlinuz
+	else
+		install -Dm644 "$builddir"/arch/arm64/boot/Image \
+			"$pkgdir"/boot/vmlinuz
+	fi
+
+	make modules_install dtbs_install \
+		ARCH="arm64" \
+		LLVM=1 \
+		INSTALL_PATH="$pkgdir"/boot \
+		INSTALL_MOD_PATH="$pkgdir"/usr \
+		INSTALL_MOD_STRIP=1 \
+		INSTALL_DTBS_PATH="$pkgdir"/boot/dtbs
+	rm -f "$pkgdir"/usr/lib/modules/*/build "$pkgdir"/usr/lib/modules/*/source
+
+	install -D "$builddir"/include/config/kernel.release \
+		"$pkgdir"/usr/share/kernel/"$_flavor"/kernel.release
+}
+
+sha512sums=""
