@@ -21,7 +21,7 @@ permissions:
 jobs:
   pmos:
     runs-on: ubuntu-24.04
-    timeout-minutes: 355
+    timeout-minutes: 180
     steps:
       - name: Checkout（拿 pmos/ 下的 aport 与 .github 下的内核源文件）
         uses: actions/checkout@v4
@@ -124,19 +124,22 @@ jobs:
           echo "===== device-vivo-y23l sha512sums ====="
           sed -n '/^sha512sums=/,/^"/p' /tmp/pmaports/device/testing/device-vivo-y23l/APKBUILD | head -6
 
-      - name: 编译内核包（含面板/DTS/补丁链，缓存命中时仅增量重编）
+      - name: 编译内核包（强制全量编译，一次性暴露所有错误）
         run: |
           set +e
-          # --lax: 跳过 strict 模式默认的 Zapping buildroots，保留 chroot 构建环境，
-          #         配合 ccache 缓存实现增量编译（源码没变的目标文件不重编）。
-          pmbootstrap -y --lax --aports /tmp/pmaports build linux-vivo-y23l
+          # 参数位置：--lax/--force 是 build 子命令的参数，必须跟在 build 后面，
+          # 放全局位置会报 "unrecognized arguments"（上一轮就是这么挂的）。
+          # --force: 强制重新编译（不因"up to date"跳过），一次性暴露所有真实错误。
+          # --lax:  跳过 strict 模式默认的 Zapping buildroots，保留构建环境。
+          pmbootstrap -y --aports /tmp/pmaports build --force --lax linux-vivo-y23l
           RC=$?
           echo "===== build exit code: $RC ====="
           if [ "$RC" -ne 0 ]; then
-            echo "===== pmbootstrap log（真实编译错误在这里）====="
-            pmbootstrap -y --aports /tmp/pmaports log 2>/dev/null | tail -200
-            echo "===== 直接读 log.txt ====="
-            tail -200 ~/.local/var/pmbootstrap/log.txt 2>/dev/null || true
+            # 注意：不要用 'pmbootstrap log'（CI 里会无限 follow 卡死 job）。
+            # 直接 tail log.txt 拿真实编译错误，限定行数。
+            echo "===== pmbootstrap log.txt（真实编译错误）====="
+            tail -250 ~/.local/var/pmbootstrap/log.txt 2>/dev/null || \
+              tail -250 /home/runner/.local/var/pmbootstrap/log.txt 2>/dev/null || true
             exit "$RC"
           fi
           echo "===== 已编译包 ====="
