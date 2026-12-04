@@ -124,6 +124,23 @@ jobs:
           echo "===== device-vivo-y23l sha512sums ====="
           sed -n '/^sha512sums=/,/^"/p' /tmp/pmaports/device/testing/device-vivo-y23l/APKBUILD | head -6
 
+      # ===== 修复缓存恢复后的目录权限 =====
+      # actions/cache 以 runner 用户解包缓存，~/.local/var/pmbootstrap/packages
+      # 会被恢复成 root 拥有；而 chroot 内的 pmos 用户要在 packages/edge 下建
+      # aarch64/ 子目录写 apk，权限不足会报 "can't create directory ... Permission denied"。
+      # 必须在 build 前放开写权限（ccache/distfiles 是 runner 层读写，不受影响）。
+      - name: 修复缓存目录权限（chroot pmos 用户需写 packages）
+        run: |
+          for d in ~/.local/var/pmbootstrap/packages ~/.local/share/pmbootstrap/packages; do
+            if [ -d "$d" ]; then
+              sudo chmod -R a+rwX "$d"
+            fi
+          done
+          sudo mkdir -p ~/.local/var/pmbootstrap/packages/edge/aarch64
+          sudo chmod -R a+rwX ~/.local/var/pmbootstrap/packages
+          echo "===== packages 权限 ====="
+          ls -ld ~/.local/var/pmbootstrap/packages/edge/aarch64 2>/dev/null || true
+
       - name: 编译内核包（强制全量编译，一次性暴露所有错误）
         run: |
           set +e
