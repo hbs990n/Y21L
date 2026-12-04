@@ -85,6 +85,9 @@ prepare() {
 		"$builddir"/drivers/input/touchscreen/goodix.c
 
 	# 4) config
+	# abuild 的 prepare() 默认 cwd 是 $srcdir，内核源码在 $srcdir/linux-wip-msm8916-7.0/
+	# 子目录里，必须先 cd 进 builddir，否则裸 make 找不到 msm8916_defconfig。
+	cd "$builddir" || return 1
 	make ARCH=arm64 LLVM=1 msm8916_defconfig
 	./scripts/config \
 		--enable CONFIG_BLK_DEV_INITRD \
@@ -161,6 +164,14 @@ prepare() {
 }
 
 build() {
+	# abuild 的 build() 默认 cwd 是 $srcdir。builddir 可能由 prepare() 设置，
+	# 也可能不存在（如 --force 单独调用），这里独立兜底探测。
+	if [ ! -d "$builddir" ]; then
+		for bd in "$srcdir"/linux-wip-msm8916-7.0 "$srcdir"/linux-7.0; do
+			[ -d "$bd" ] && { builddir="$bd"; break; }
+		done
+	fi
+	cd "$builddir" || return 1
 	unset LDFLAGS
 	make ARCH="arm64" LLVM=1 HOSTLDFLAGS="-fuse-ld=lld" \
 		KBUILD_BUILD_VERSION=$((pkgrel + 1 ))
@@ -168,6 +179,13 @@ build() {
 
 package() {
 	mkdir -p "$pkgdir"/boot
+	# 同 build()，独立兜底探测 builddir。
+	if [ ! -d "$builddir" ]; then
+		for bd in "$srcdir"/linux-wip-msm8916-7.0 "$srcdir"/linux-7.0; do
+			[ -d "$bd" ] && { builddir="$bd"; break; }
+		done
+	fi
+	cd "$builddir" || return 1
 
 	if [ -f "$builddir"/arch/arm64/boot/Image.gz ]; then
 		install -Dm644 "$builddir"/arch/arm64/boot/Image.gz \
