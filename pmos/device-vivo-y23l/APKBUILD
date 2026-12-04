@@ -13,14 +13,12 @@ depends="
 	mkbootimg
 	postmarketos-base
 	soc-qcom-msm8916
+	linux-vivo-y23l
 "
 makedepends="devicepkg-dev"
 source="
 	deviceinfo
 	modules-initfs
-"
-subpackages="
-	$pkgname-kernel:kernel_mainline
 "
 
 build() {
@@ -29,12 +27,6 @@ build() {
 
 package() {
 	devicepkg_package $startdir $pkgname
-}
-
-kernel_mainline() {
-	pkgdesc="Mainline kernel for Vivo Y21L/Y23L"
-	depends="linux-vivo-y23l"
-	devicepkg_subpackage_kernel $startdir $pkgname $subpkgname
 }
 
 sha512sums=""
