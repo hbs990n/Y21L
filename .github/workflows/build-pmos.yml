@@ -213,6 +213,9 @@ jobs:
             if [ -d "$d" ]; then
               sudo chown -R 12345:12345 "$d"
               sudo chmod -R a+rwX "$d"
+              # 限制 ccache 体积，避免 env 缓存无限膨胀挤爆 runner 磁盘
+              echo "max_size = 2G" | sudo tee "$d/ccache.conf" >/dev/null
+              sudo chown 12345:12345 "$d/ccache.conf"
               echo "ccache dir fixed: $d"
             fi
           done
@@ -220,6 +223,15 @@ jobs:
           find ~/.local/var/pmbootstrap/packages -name '*.apk' 2>/dev/null | head -20 || true
           echo "===== abuild key 权限 ====="
           ls -l ~/.local/var/pmbootstrap/config_abuild/ 2>/dev/null || true
+
+      - name: 释放 runner 磁盘（内核 LLVM 全量产物 + ccache 需要 10GB+）
+        run: |
+          echo "===== 清理前 ====="; df -h / /mnt 2>/dev/null || df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+                      "$AGENT_TOOLSDIRECTORY" 2>/dev/null || true
+          sudo apt-get clean 2>/dev/null || true
+          echo "===== 清理后 ====="; df -h / /mnt 2>/dev/null || df -h /
 
       - name: 编译内核包（增量：命中缓存则 up-to-date 跳过，不重编）
         run: |
@@ -233,6 +245,8 @@ jobs:
           pmbootstrap -y --aports /tmp/pmaports build --lax linux-vivo-y23l
           RC=$?
           echo "===== build exit code: $RC ====="
+          echo "===== 构建后磁盘 ====="; df -h / 2>/dev/null || true
+          echo "===== 构建后内存 ====="; free -m 2>/dev/null || true
           if [ "$RC" -ne 0 ]; then
             # 注意：不要用 'pmbootstrap log'（CI 里会无限 follow 卡死 job）。
             # 直接 tail log.txt 拿真实编译错误，限定行数。
@@ -240,7 +254,7 @@ jobs:
             LOG=~/.local/var/pmbootstrap/log.txt
             [ -f "$LOG" ] || LOG=/home/runner/.local/var/pmbootstrap/log.txt
             echo "----- 错误行（含上下文）-----"
-            grep -nE "error:|Error [0-9]|FATAL|undefined reference|No such file|not found" "$LOG" 2>/dev/null | tail -40 || true
+            grep -nE "error:|Error [0-9]|FATAL|undefined reference|No such file|No space left|Killed|signal" "$LOG" 2>/dev/null | tail -40 || true
             echo "----- 首个 error 前后 30 行 -----"
             N=$(grep -nE "error:|Error [0-9]|FATAL" "$LOG" 2>/dev/null | head -1 | cut -d: -f1)
             if [ -n "$N" ]; then S=$((N>30?N-30:1)); sed -n "${S},$((N+10))p" "$LOG"; fi
