@@ -129,7 +129,7 @@ jobs:
       # 会被恢复成 root 拥有；而 chroot 内的 pmos 用户要在 packages/edge 下建
       # aarch64/ 子目录写 apk，权限不足会报 "can't create directory ... Permission denied"。
       # 必须在 build 前放开写权限（ccache/distfiles 是 runner 层读写，不受影响）。
-      - name: 修复缓存目录权限（chroot pmos 用户需写 packages）
+      - name: 修复缓存目录权限与旧签名索引（chroot pmos 用户需写 packages）
         run: |
           for d in ~/.local/var/pmbootstrap/packages ~/.local/share/pmbootstrap/packages; do
             if [ -d "$d" ]; then
@@ -138,8 +138,16 @@ jobs:
           done
           sudo mkdir -p ~/.local/var/pmbootstrap/packages/edge/aarch64
           sudo chmod -R a+rwX ~/.local/var/pmbootstrap/packages
-          echo "===== packages 权限 ====="
-          ls -ld ~/.local/var/pmbootstrap/packages/edge/aarch64 2>/dev/null || true
+          # 缓存里的 apk / APKINDEX.tar.gz 都是上一次 run 的 abuild key 签的；
+          # 每个新 run 都会重新 generate abuild keys，旧签名不再被信任，
+          # 导致 "APKINDEX.tar.gz: UNTRUSTED signature" → Failed to create index。
+          # 其中还可能残留已废弃的子包（如 device-vivo-y23l-kernel）。
+          # 全部删掉，让本轮用新 key 干净重建（ccache 保留，编译仍可复用加速）。
+          sudo find ~/.local/var/pmbootstrap/packages ~/.local/share/pmbootstrap/packages \
+            \( -name 'APKINDEX*' -o -name '*.apk' \) -delete 2>/dev/null || true
+          echo "===== 残留 apk/APKINDEX（应为空）====="
+          find ~/.local/var/pmbootstrap/packages ~/.local/share/pmbootstrap/packages \
+            \( -name 'APKINDEX*' -o -name '*.apk' \) 2>/dev/null || true
 
       - name: 编译内核包（强制全量编译，一次性暴露所有错误）
         run: |
