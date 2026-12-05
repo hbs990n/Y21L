@@ -260,10 +260,23 @@ jobs:
             if [ -n "$N" ]; then S=$((N>30?N-30:1)); sed -n "${S},$((N+10))p" "$LOG"; fi
             echo "----- 日志尾部 80 行 -----"
             tail -80 "$LOG" 2>/dev/null || true
+            echo "----- dmesg 尾部（看是否被 OOM/信号杀掉）-----"
+            sudo dmesg 2>/dev/null | tail -25 || true
             exit "$RC"
           fi
           echo "===== 已编译包 ====="
           ls -l ~/.local/var/pmbootstrap/packages/*/ 2>/dev/null || true
+
+      - name: 失败时上传完整构建日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pmb-build-log
+          path: |
+            ~/.local/var/pmbootstrap/log.txt
+            /home/runner/.local/var/pmbootstrap/log.txt
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: 生成镜像
         run: |
