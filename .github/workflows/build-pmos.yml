@@ -206,6 +206,16 @@ jobs:
           if [ -d ~/.local/var/pmbootstrap/config_apk_keys ]; then
             sudo chmod -R a+rX ~/.local/var/pmbootstrap/config_apk_keys
           fi
+          # ccache 目录从缓存恢复后属 runner，chroot 内 pmos(uid 12345) 写不进 tmp/，
+          # 编译第一步就报 "ccache: error: failed to create temporary file ... Permission denied"。
+          # 直接 chown 给 12345 并放开写权限（ccache 不要求私密权限）。
+          for d in ~/.local/var/pmbootstrap/cache_ccache_*; do
+            if [ -d "$d" ]; then
+              sudo chown -R 12345:12345 "$d"
+              sudo chmod -R a+rwX "$d"
+              echo "ccache dir fixed: $d"
+            fi
+          done
           echo "===== 可复用的已编译包（应保留，不删）====="
           find ~/.local/var/pmbootstrap/packages -name '*.apk' 2>/dev/null | head -20 || true
           echo "===== abuild key 权限 ====="
