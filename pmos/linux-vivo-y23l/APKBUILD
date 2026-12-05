@@ -6,7 +6,7 @@ maintainer="hbs990n <hbs990n@users.noreply.github.com>"
 _flavor="vivo-y23l"
 pkgname=linux-$_flavor
 pkgver=7.0.0
-pkgrel=0
+pkgrel=1
 pkgdesc="Mainline kernel for Vivo Y21L/Y23L (msm8916, video-mode DSI panel)"
 arch="aarch64"
 url="https://github.com/msm8916-mainline/linux"
@@ -127,7 +127,7 @@ prepare() {
 		--enable CONFIG_DRM_MSM_DSI_28NM_PHY \
 		--enable CONFIG_DRM_PANEL \
 		--enable CONFIG_DRM_PANEL_VIVO_Y21L \
-		--disable CONFIG_DRM_FBDEV_EMULATION \
+		--enable CONFIG_DRM_FBDEV_EMULATION \
 		--enable CONFIG_IOMMU_SUPPORT \
 		--enable CONFIG_IOMMU_IO_PGTABLE_LPAE \
 		--enable CONFIG_QCOM_IOMMU \
@@ -158,7 +158,8 @@ prepare() {
 	echo "===== config sanity ====="
 	for k in CONFIG_DRM_MSM CONFIG_DRM_MSM_DSI CONFIG_DRM_MSM_DSI_28NM_PHY \
 		 CONFIG_DRM_PANEL_VIVO_Y21L CONFIG_QCOM_IOMMU CONFIG_SERIAL_MSM_CONSOLE \
-		 CONFIG_MMC_SDHCI_MSM CONFIG_EXT4_FS CONFIG_USB_CONFIGFS_RNDIS; do
+		 CONFIG_MMC_SDHCI_MSM CONFIG_EXT4_FS CONFIG_USB_CONFIGFS_RNDIS \
+		 CONFIG_DRM_FBDEV_EMULATION CONFIG_FRAMEBUFFER_CONSOLE; do
 		grep -q "^$k=y" .config || { echo "FATAL: $k not enabled"; return 1; }
 	done
 	grep -q "MSM8916_VIVO_Y23L\|vivo,y23l" arch/arm64/boot/dts/qcom/msm8916-vivo-y23l.dts
