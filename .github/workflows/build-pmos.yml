@@ -36,33 +36,82 @@ jobs:
           sudo pip3 install --break-system-packages /tmp/pmbootstrap
           pmbootstrap --version
 
-      # ===== 落盘缓存：增量构建核心 =====
-      # GitHub Actions 每次都是全新 runner，不挂缓存的话 ccache、已编译 apk、
-      # 下载的源码全部丢失，每次只能全量重编。
-      # 拆成 restore/save 两步 + save 用 if:always()：即使本次编译失败，
-      # 已经编出的目标文件也会落盘，下次继续复用（只重编改动的部分）。
-      - name: 恢复编译缓存（ccache + 已编译包 + 源码，增量构建）
-        id: cache-pmos
+      # ===== 落盘缓存：增量构建核心（已按 pmbootstrap v3 源码校正）=====
+      # 关键教训（曾导致每次全量重编 23 分钟）：
+      #   1. pmbootstrap v3 的 ccache 目录是 $WORK/cache_ccache_$ARCH（按架构分），
+      #      不是 cache_ccache！之前缓存了不存在的目录，ccache 从未真正落盘。
+      #      $WORK = ~/.local/var/pmbootstrap（见 pmb/core/config.py:82）。
+      #   2. abuild 签名 key 在 $WORK/config_abuild，必须缓存，否则每轮
+      #      "generate abuild keys" 导致旧 apk 签名失效、只能删 apk 重编。
+      #   3. chroot_*（构建环境/工具链）也必须缓存，否则每轮重建 chroot。
+      #   4. build 不能用 --force（会绕过 up-to-date 判断）。
+      # 缓存分两层，避免"源码一改连 ccache/chroot 一起失效"：
+      #   A. env 层（ccache_*/chroot_*/abuild key/distfiles）：稳定 key，永远复用最近一次。
+      #   B. pkg 层（packages/*.apk + APKINDEX）：源码 hash key，源码不变则命中→
+      #      pmbootstrap get_status 判 UNNECESSARY→完全跳过编译；源码改了则重编，
+      #      但 A 层的 ccache + chroot 仍命中，编译飞快。
+      - name: 计算注入源内容 hash
+        id: src-hash
+        run: |
+          H=$(cat \
+            pmos/linux-vivo-y23l/APKBUILD \
+            pmos/device-vivo-y23l/APKBUILD \
+            pmos/device-vivo-y23l/deviceinfo \
+            pmos/device-vivo-y23l/modules-initfs \
+            .github/panel_vivo_y21l_nt35510s.c \
+            .github/patch_lkalign_v53.py \
+            .github/patch_eot_clk_v54.py \
+            .github/patch_goodix_v37.py \
+            .github/dts/msm8916-vivo-y23l-v41.dts \
+            | sha256sum | cut -c1-16)
+          echo "hash=$H" >> "$GITHUB_OUTPUT"
+          echo "注入源 hash: $H"
+
+      # A 层：编译环境（按架构 ccache + chroot + abuild key + distfiles）
+      - name: 恢复编译环境缓存（ccache_*/chroot_*/key）
+        id: cache-env
         uses: actions/cache/restore@v4
         with:
           path: |
-            ~/.local/var/pmbootstrap/cache_ccache
-            ~/.local/var/pmbootstrap/cache_distfiles
-            ~/.local/var/pmbootstrap/packages
-            ~/.local/share/pmbootstrap/packages
-            ~/.cache/ccache
-          key: pmos-y23l-build-${{ github.run_id }}
+            ~/.local/var/pmbootstrap/cache_ccache_*/
+            ~/.local/var/pmbootstrap/cache_distfiles/
+            ~/.local/var/pmbootstrap/cache_apk_*/
+            ~/.local/var/pmbootstrap/config_abuild/
+            ~/.local/var/pmbootstrap/config_apk_keys/
+            ~/.local/var/pmbootstrap/chroot_*/
+          key: pmos-env-v1-${{ github.run_id }}
           restore-keys: |
-            pmos-y23l-build-
+            pmos-env-v1-
+
+      # B 层：编译产物（apk 与签名 key 配套，源码 hash 不变才能复用）
+      - name: 恢复编译产物缓存（packages，按源码 hash）
+        id: cache-pkgs
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.local/var/pmbootstrap/packages/
+          key: pmos-pkgs-${{ steps.src-hash.outputs.hash }}-${{ github.run_id }}
+          restore-keys: |
+            pmos-pkgs-${{ steps.src-hash.outputs.hash }}-
 
       - name: 缓存命中报告
         run: |
-          echo "cache hit: ${{ steps.cache-pmos.outputs.cache-hit }}"
-          echo "===== ccache 现状 ====="
-          CCACHE_DIR=~/.local/var/pmbootstrap/cache_ccache ccache -s 2>/dev/null || true
+          echo "env cache hit: ${{ steps.cache-env.outputs.cache-hit }}"
+          echo "pkg cache hit: ${{ steps.cache-pkgs.outputs.cache-hit }}"
+          echo "===== ccache 目录（按架构，真实路径）====="
+          du -sh ~/.local/var/pmbootstrap/cache_ccache_* 2>/dev/null || echo "无 ccache 目录（首次构建）"
+          echo "===== ccache 统计 ====="
+          for d in ~/.local/var/pmbootstrap/cache_ccache_*; do
+            [ -d "$d" ] || continue
+            echo "--- $d ---"
+            CCACHE_DIR="$d" ccache -s 2>/dev/null | grep -Ei 'hits|misses|cache size|files' || true
+          done
+          echo "===== chroot 目录 ====="
+          ls -d ~/.local/var/pmbootstrap/chroot_* 2>/dev/null || echo "无 chroot（首次构建）"
+          echo "===== abuild key ====="
+          ls ~/.local/var/pmbootstrap/config_abuild/*.pub 2>/dev/null || echo "无 key（首次构建）"
           echo "===== 已编译包 ====="
-          find ~/.local/share/pmbootstrap/packages ~/.local/var/pmbootstrap/packages \
-            -name '*.apk' 2>/dev/null | head -20 || true
+          find ~/.local/var/pmbootstrap/packages -name '*.apk' 2>/dev/null | head -20 || true
 
       - name: 克隆 pmaports
         run: |
@@ -129,8 +178,13 @@ jobs:
       # 会被恢复成 root 拥有；而 chroot 内的 pmos 用户要在 packages/edge 下建
       # aarch64/ 子目录写 apk，权限不足会报 "can't create directory ... Permission denied"。
       # 必须在 build 前放开写权限（ccache/distfiles 是 runner 层读写，不受影响）。
-      - name: 修复缓存目录权限与旧签名索引（chroot pmos 用户需写 packages）
+      - name: 修复缓存目录权限（chroot pmos 用户需写 packages）
         run: |
+          # actions/cache 以 runner 用户解包缓存，packages 目录会被恢复成 root 拥有；
+          # chroot 内的 pmos 用户要往 packages/edge/aarch64 写 apk，权限不足会报
+          # "can't create directory ... Permission denied"。build 前放开写权限。
+          # 注意：现在 config_abuild（abuild 签名 key）已随 env 层缓存持久化，
+          # key 稳定 → 旧 apk / APKINDEX 签名仍受信任，不再需要删除它们（删了就白编）。
           for d in ~/.local/var/pmbootstrap/packages ~/.local/share/pmbootstrap/packages; do
             if [ -d "$d" ]; then
               sudo chmod -R a+rwX "$d"
@@ -138,25 +192,19 @@ jobs:
           done
           sudo mkdir -p ~/.local/var/pmbootstrap/packages/edge/aarch64
           sudo chmod -R a+rwX ~/.local/var/pmbootstrap/packages
-          # 缓存里的 apk / APKINDEX.tar.gz 都是上一次 run 的 abuild key 签的；
-          # 每个新 run 都会重新 generate abuild keys，旧签名不再被信任，
-          # 导致 "APKINDEX.tar.gz: UNTRUSTED signature" → Failed to create index。
-          # 其中还可能残留已废弃的子包（如 device-vivo-y23l-kernel）。
-          # 全部删掉，让本轮用新 key 干净重建（ccache 保留，编译仍可复用加速）。
-          sudo find ~/.local/var/pmbootstrap/packages ~/.local/share/pmbootstrap/packages \
-            \( -name 'APKINDEX*' -o -name '*.apk' \) -delete 2>/dev/null || true
-          echo "===== 残留 apk/APKINDEX（应为空）====="
-          find ~/.local/var/pmbootstrap/packages ~/.local/share/pmbootstrap/packages \
-            \( -name 'APKINDEX*' -o -name '*.apk' \) 2>/dev/null || true
+          echo "===== 可复用的已编译包（应保留，不删）====="
+          find ~/.local/var/pmbootstrap/packages -name '*.apk' 2>/dev/null | head -20 || true
 
-      - name: 编译内核包（强制全量编译，一次性暴露所有错误）
+      - name: 编译内核包（增量：命中缓存则 up-to-date 跳过，不重编）
         run: |
           set +e
-          # 参数位置：--lax/--force 是 build 子命令的参数，必须跟在 build 后面，
-          # 放全局位置会报 "unrecognized arguments"（上一轮就是这么挂的）。
-          # --force: 强制重新编译（不因"up to date"跳过），一次性暴露所有真实错误。
-          # --lax:  跳过 strict 模式默认的 Zapping buildroots，保留构建环境。
-          pmbootstrap -y --aports /tmp/pmaports build --force --lax linux-vivo-y23l
+          # 关键：不能用 --force！force=True 会让 pmbootstrap 把包状态设为 NEW，
+          # 绕过 get_status 的 up-to-date 判断（源码 "pmb/build/other.py:82"）。
+          # 去掉 --force 后：packages 缓存命中 + 版本一致 → UNNECESSARY → 完全跳过编译。
+          # 源码改了 → 新 hash key 不命中 packages → 重编，但 ccache/chroot 仍命中→快。
+          # --lax: 跳过 strict 模式默认的 Zapping buildroots，保留缓存的 chroot。
+          # 参数位置：--lax 是 build 子命令参数，必须跟在 build 后面。
+          pmbootstrap -y --aports /tmp/pmaports build --lax linux-vivo-y23l
           RC=$?
           echo "===== build exit code: $RC ====="
           if [ "$RC" -ne 0 ]; then
@@ -168,8 +216,7 @@ jobs:
             exit "$RC"
           fi
           echo "===== 已编译包 ====="
-          ls -l ~/.local/share/pmbootstrap/packages/*/ 2>/dev/null || \
-            ls -l ~/.local/var/pmbootstrap/packages/*/ 2>/dev/null || true
+          ls -l ~/.local/var/pmbootstrap/packages/*/ 2>/dev/null || true
 
       - name: 生成镜像
         run: |
@@ -195,17 +242,27 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-      # 无论成功失败都落盘：失败时已编出的目标文件/ccache 也保留，
-      # 下次 run 通过 restore-keys 恢复，实现增量（只重编改动内容）。
-      - name: 落盘编译缓存（always，供下次增量构建）
+      # 无论成功失败都落盘：失败时已编出的 ccache/chroot 也保留。
+      # 分两层 save，与 restore 的 key 严格对应（cache/save 不会前缀匹配）。
+      - name: 落盘编译环境缓存（ccache_*/chroot_*/key，稳定 key）
         if: always()
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: |
-            ~/.local/var/pmbootstrap/cache_ccache
-            ~/.local/var/pmbootstrap/cache_distfiles
-            ~/.local/var/pmbootstrap/packages
-            ~/.local/share/pmbootstrap/packages
-            ~/.cache/ccache
-          key: pmos-y23l-build-${{ github.run_id }}
+            ~/.local/var/pmbootstrap/cache_ccache_*/
+            ~/.local/var/pmbootstrap/cache_distfiles/
+            ~/.local/var/pmbootstrap/cache_apk_*/
+            ~/.local/var/pmbootstrap/config_abuild/
+            ~/.local/var/pmbootstrap/config_apk_keys/
+            ~/.local/var/pmbootstrap/chroot_*/
+          key: pmos-env-v1-${{ github.run_id }}
+
+      - name: 落盘编译产物缓存（packages，按源码 hash）
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.local/var/pmbootstrap/packages/
+          key: pmos-pkgs-${{ steps.src-hash.outputs.hash }}-${{ github.run_id }}
