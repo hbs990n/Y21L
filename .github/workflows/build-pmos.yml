@@ -67,8 +67,11 @@ jobs:
           echo "hash=$H" >> "$GITHUB_OUTPUT"
           echo "注入源 hash: $H"
 
-      # A 层：编译环境（按架构 ccache + chroot + abuild key + distfiles）
-      - name: 恢复编译环境缓存（ccache_*/chroot_*/key）
+      # A 层：编译缓存（按架构 ccache + distfiles）。
+      # 注意：绝不缓存 chroot_* —— chroot 是活跃挂载，内含 /proc 等虚拟文件系统，
+      # actions/cache 用 tar 打包会报 Permission denied 导致整个缓存保存失败。
+      # chroot 重建只需几分钟，不是瓶颈；ccache 才是编译加速的关键。
+      - name: 恢复编译环境缓存（ccache_*/distfiles）
         id: cache-env
         uses: actions/cache/restore@v4
         with:
@@ -76,20 +79,20 @@ jobs:
             ~/.local/var/pmbootstrap/cache_ccache_*/
             ~/.local/var/pmbootstrap/cache_distfiles/
             ~/.local/var/pmbootstrap/cache_apk_*/
-            ~/.local/var/pmbootstrap/config_abuild/
-            ~/.local/var/pmbootstrap/config_apk_keys/
-            ~/.local/var/pmbootstrap/chroot_*/
           key: pmos-env-v1-${{ github.run_id }}
           restore-keys: |
             pmos-env-v1-
 
-      # B 层：编译产物（apk 与签名 key 配套，源码 hash 不变才能复用）
-      - name: 恢复编译产物缓存（packages，按源码 hash）
+      # B 层：编译产物 + 签名 key（必须配套！否则 pkg 命中但 key 是新一轮生成的，
+      # APKINDEX 会 UNTRUSTED）。按源码 hash 做 key：源码不变→命中→跳过编译。
+      - name: 恢复编译产物缓存（packages + abuild key，按源码 hash）
         id: cache-pkgs
         uses: actions/cache/restore@v4
         with:
           path: |
             ~/.local/var/pmbootstrap/packages/
+            ~/.local/var/pmbootstrap/config_abuild/
+            ~/.local/var/pmbootstrap/config_apk_keys/
           key: pmos-pkgs-${{ steps.src-hash.outputs.hash }}-${{ github.run_id }}
           restore-keys: |
             pmos-pkgs-${{ steps.src-hash.outputs.hash }}-
@@ -192,8 +195,21 @@ jobs:
           done
           sudo mkdir -p ~/.local/var/pmbootstrap/packages/edge/aarch64
           sudo chmod -R a+rwX ~/.local/var/pmbootstrap/packages
+          # config_abuild（abuild 签名 key）从缓存恢复时被 tar 解成 600/属 runner，
+          # 而 chroot 内 pmos 用户 uid=12345（pmb/config/__init__.py:140）要读私钥签名。
+          # 恢复后 chown 回 12345；私钥保持 600（abuild/signify 强制要求，不能 world-readable）。
+          if [ -d ~/.local/var/pmbootstrap/config_abuild ]; then
+            sudo chown -R 12345:12345 ~/.local/var/pmbootstrap/config_abuild
+            sudo chmod 600 ~/.local/var/pmbootstrap/config_abuild/*.rsa 2>/dev/null || true
+            sudo chmod 644 ~/.local/var/pmbootstrap/config_abuild/*.pub 2>/dev/null || true
+          fi
+          if [ -d ~/.local/var/pmbootstrap/config_apk_keys ]; then
+            sudo chmod -R a+rX ~/.local/var/pmbootstrap/config_apk_keys
+          fi
           echo "===== 可复用的已编译包（应保留，不删）====="
           find ~/.local/var/pmbootstrap/packages -name '*.apk' 2>/dev/null | head -20 || true
+          echo "===== abuild key 权限 ====="
+          ls -l ~/.local/var/pmbootstrap/config_abuild/ 2>/dev/null || true
 
       - name: 编译内核包（增量：命中缓存则 up-to-date 跳过，不重编）
         run: |
@@ -242,9 +258,32 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-      # 无论成功失败都落盘：失败时已编出的 ccache/chroot 也保留。
+      # 无论成功失败都落盘：失败时已编出的 ccache 也保留。
       # 分两层 save，与 restore 的 key 严格对应（cache/save 不会前缀匹配）。
-      - name: 落盘编译环境缓存（ccache_*/chroot_*/key，稳定 key）
+      # 打包前先放开权限：abuild 私钥(.rsa)属 chroot 内 pmos 用户、权限 600，
+      # runner 用户 tar 打包会 Permission denied；ccache/distfiles 同理可能属 root。
+      - name: 放开缓存目录读权限（供 tar 打包，私钥 chown 保持 600）
+        if: always()
+        run: |
+          for d in ~/.local/var/pmbootstrap/cache_ccache_* \
+                   ~/.local/var/pmbootstrap/cache_distfiles \
+                   ~/.local/var/pmbootstrap/cache_apk_* \
+                   ~/.local/var/pmbootstrap/config_apk_keys \
+                   ~/.local/var/pmbootstrap/packages; do
+            [ -d "$d" ] && sudo chown -R "$(id -u):$(id -g)" "$d" && sudo chmod -R a+rX "$d"
+          done
+          # 私钥：abuild/signify 强制 600 且不能 world-readable。
+          # 只 chown 给 runner（tar 可读），权限保持 600；restore 后再 chown 回 12345。
+          if [ -d ~/.local/var/pmbootstrap/config_abuild ]; then
+            sudo chown -R "$(id -u):$(id -g)" ~/.local/var/pmbootstrap/config_abuild
+            sudo chmod 700 ~/.local/var/pmbootstrap/config_abuild
+            sudo chmod 600 ~/.local/var/pmbootstrap/config_abuild/*.rsa 2>/dev/null || true
+            sudo chmod 644 ~/.local/var/pmbootstrap/config_abuild/*.pub 2>/dev/null || true
+          fi
+          echo "===== 权限放开后 ====="
+          ls -l ~/.local/var/pmbootstrap/config_abuild/ 2>/dev/null || true
+
+      - name: 落盘编译环境缓存（ccache_*/distfiles，稳定 key）
         if: always()
         continue-on-error: true
         uses: actions/cache/save@v4
@@ -253,16 +292,15 @@ jobs:
             ~/.local/var/pmbootstrap/cache_ccache_*/
             ~/.local/var/pmbootstrap/cache_distfiles/
             ~/.local/var/pmbootstrap/cache_apk_*/
-            ~/.local/var/pmbootstrap/config_abuild/
-            ~/.local/var/pmbootstrap/config_apk_keys/
-            ~/.local/var/pmbootstrap/chroot_*/
           key: pmos-env-v1-${{ github.run_id }}
 
-      - name: 落盘编译产物缓存（packages，按源码 hash）
+      - name: 落盘编译产物缓存（packages + abuild key，按源码 hash）
         if: always()
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: |
             ~/.local/var/pmbootstrap/packages/
+            ~/.local/var/pmbootstrap/config_abuild/
+            ~/.local/var/pmbootstrap/config_apk_keys/
           key: pmos-pkgs-${{ steps.src-hash.outputs.hash }}-${{ github.run_id }}
