@@ -6,7 +6,7 @@ maintainer="hbs990n <hbs990n@users.noreply.github.com>"
 _flavor="vivo-y23l"
 pkgname=linux-$_flavor
 pkgver=7.0.0
-pkgrel=1
+pkgrel=2
 pkgdesc="Mainline kernel for Vivo Y21L/Y23L (msm8916, video-mode DSI panel)"
 arch="aarch64"
 url="https://github.com/msm8916-mainline/linux"
@@ -197,7 +197,9 @@ package() {
 			"$pkgdir"/boot/vmlinuz
 	fi
 
-	make modules_install dtbs_install \
+	# -j1 必须：modules_install 在 fakeroot 下并发 strip 会破坏 fakeroot payload
+	# （"libfakeroot internal error: payload not recognized!"），导致安装中途失败。
+	make -j1 modules_install dtbs_install \
 		ARCH="arm64" \
 		LLVM=1 \
 		INSTALL_PATH="$pkgdir"/boot \
