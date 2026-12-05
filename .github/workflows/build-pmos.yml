@@ -227,8 +227,15 @@ jobs:
             # 注意：不要用 'pmbootstrap log'（CI 里会无限 follow 卡死 job）。
             # 直接 tail log.txt 拿真实编译错误，限定行数。
             echo "===== pmbootstrap log.txt（真实编译错误）====="
-            tail -250 ~/.local/var/pmbootstrap/log.txt 2>/dev/null || \
-              tail -250 /home/runner/.local/var/pmbootstrap/log.txt 2>/dev/null || true
+            LOG=~/.local/var/pmbootstrap/log.txt
+            [ -f "$LOG" ] || LOG=/home/runner/.local/var/pmbootstrap/log.txt
+            echo "----- 错误行（含上下文）-----"
+            grep -nE "error:|Error [0-9]|FATAL|undefined reference|No such file|not found" "$LOG" 2>/dev/null | tail -40 || true
+            echo "----- 首个 error 前后 30 行 -----"
+            N=$(grep -nE "error:|Error [0-9]|FATAL" "$LOG" 2>/dev/null | head -1 | cut -d: -f1)
+            if [ -n "$N" ]; then S=$((N>30?N-30:1)); sed -n "${S},$((N+10))p" "$LOG"; fi
+            echo "----- 日志尾部 80 行 -----"
+            tail -80 "$LOG" 2>/dev/null || true
             exit "$RC"
           fi
           echo "===== 已编译包 ====="
